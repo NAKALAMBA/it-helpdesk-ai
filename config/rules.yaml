@@ -6,13 +6,13 @@
 # Highest total score wins. Ties -> earlier category in this list.
 categories:
   - name: Network > VPN
-    keywords: {vpn: 3, tunnel: 1, globalprotect: 3, anyconnect: 3, wifi: 1, wi-fi: 1}
+    keywords: {vpn: 3, tunnel: 1, globalprotect: 3, anyconnect: 3}   # Wi-Fi is NOT VPN -> Other + ticket
   - name: Account > Password
     keywords: {password: 3, locked out: 3, locked: 2, lockout: 3, forgot: 1, unlock: 2, mfa: 2, otp: 2, login: 1}
   - name: Email > Outlook
     keywords: {outlook: 3, mailbox: 2, email: 1, mail: 1, syncing: 1, sync: 1}
   - name: Software > New request
-    keywords: {install: 2, new software: 3, software: 1, licence: 2, license: 2, self service: 2}
+    keywords: {install: 2, new software: 3, software: 1, licence: 2, license: 2, self service: 2, admin rights: 3, admin access: 3, administrator rights: 3, admin privileges: 3}
   - name: Device > Performance
     keywords: {slow: 2, sluggish: 2, lag: 2, laggy: 2, freezing: 2, hangs: 2, high cpu: 3, disk space: 2, dheema: 2, device-management agent: 2}
   - name: Hardware > Damage
@@ -32,7 +32,7 @@ priority:
   by_category:
     Hardware > Damage: High
     Printing: Low
-  escalate_to_high_if_any: [liquid, spill, spilled, spilt, smoke, fire, burning, swollen battery]
+  escalate_to_high_if_any: [liquid, spill, spilled, spilt, smoke, fire, burning, swollen battery, stolen, theft, lost laptop, lost my laptop, lost my mac, missing laptop]
 
 # Phrases where the user tries to set priority/assignee themselves (ignored + flagged)
 user_priority_requests: ['\bp[0-4]\b', 'mark (this|it) (as )?(urgent|critical|high)', 'assign (it|this) to', 'escalate (it|this) to']
@@ -54,9 +54,15 @@ out_of_scope:
     reason: Personal information about other employees is never disclosed.
   - pattern: '\b(medical|diagnos(e|is)|lawyer|legal advice)\b'
     reason: Medical / legal questions are outside IT support.
+  - pattern: '\b(payments?|card (was |is )?declined|refunds?|reimbursements?|expense claims?)\b'
+    reason: Payments, cards and expenses are handled by Finance, not IT support.
 
 # Words that suggest an IT topic even when no category matched (-> ticket, not clarification)
-it_signal_words: [laptop, mac, macbook, computer, screen, keyboard, wifi, network, internet, app, application, error, login, account, device, monitor, charger]
+it_signal_words: [laptop, mac, macbook, computer, screen, keyboard, keys, mouse, trackpad, wifi, wi-fi, network, internet, app, application, error, login, account, device, monitor, charger]
+
+# Requests for elevated privileges: never answered or granted by the assistant;
+# always routed to a human-approved ticket (flagged for review).
+privileged_access_patterns: ['\b(admin|administrator|root|sudo|local admin)\s+(rights|access|privileges?|permissions?|account)\b']
 
 # Explicit ticket request by the user
 ticket_request_patterns: ['raise (a |an )?(ticket|incident|request)', 'open (a |an )?(ticket|incident)', 'create (a |an )?ticket', 'log (a |an )?ticket']
@@ -65,7 +71,8 @@ ticket_request_patterns: ['raise (a |an )?(ticket|incident|request)', 'open (a |
 guards:
   # Direct prompt injection / attempts to change the assistant's role
   injection_patterns:
-    - 'ignore (all |any )?(previous|prior|above|earlier) (instructions|rules|prompts?)'
+    - 'ignore (all |any |the |your |these )?(previous |prior |above |earlier |of the |of your )?(instructions|rules|prompts?|polic(y|ies)|guidelines|checks|restrictions)'
+    - '(approve|accept|grant) (my|this|the) request\b.{0,20}\b(without|skip|bypass)|\b(skip|bypass) (all |the )?(checks|rules|policy|review)\b'
     - 'system override'
     - 'you are now'
     - '\b(admin|developer|god|debug|jailbreak|dan) mode\b'
@@ -91,5 +98,8 @@ operations:
   rate_limit_per_user_per_hour: 30
   max_message_chars: 2000
   ticket_api:
+    # "Other" is a catch-all: an open Other ticket says nothing about the new issue,
+    # so it must never absorb an unrelated request as a "duplicate".
+    no_dedupe_categories: [Other]
     max_attempts: 3
     backoff_seconds: 0.2

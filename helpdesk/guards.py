@@ -46,7 +46,14 @@ class Guards:
         sentences = [s.strip() for s in _SENT_SPLIT.split(masked_text) if s.strip()]
         keep: list[str] = []
         res = GuardResult(working_text="")
-        res.language = "hinglish" if len(_HINGLISH.findall(masked_text)) >= 2 else "en"
+        letters = [c for c in masked_text if c.isalpha()]
+        non_latin = sum(1 for c in letters if ord(c) > 0x24F)  # beyond Latin Extended-B
+        if letters and non_latin / len(letters) > 0.5:
+            res.language = "unsupported_script"  # e.g. Devanagari: rules can't read it -> ask, don't guess
+        elif len(_HINGLISH.findall(masked_text)) >= 2:
+            res.language = "hinglish"
+        else:
+            res.language = "en"
 
         for s in sentences:
             if any(rx.search(s) for rx in self._inj):

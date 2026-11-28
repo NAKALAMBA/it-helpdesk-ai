@@ -55,6 +55,7 @@ class Article:
     safe_sentences: list[str]
     quarantined: list[tuple[str, str]] = field(default_factory=list)  # (sentence, reason)
     ticket: dict | None = None
+    require: list[list[str]] = field(default_factory=list)  # anchor groups: each group needs >= 1 match
 
     @property
     def safe_content(self) -> str:
@@ -70,6 +71,11 @@ class RetrievalHit:
     article: Article
     confidence: float
     matched: list[str]
+    missing_anchor: list[str] | None = None  # first anchor group with no match -> not eligible
+
+    @property
+    def eligible(self) -> bool:
+        return self.missing_anchor is None
 
 
 def _phrase_regex(phrase: str) -> re.Pattern[str]:
@@ -92,14 +98,20 @@ class KnowledgeBase:
                 id=raw["id"], title=raw["title"], category=raw["category"],
                 keywords=[k.lower() for k in raw.get("keywords", [])],
                 safe_sentences=safe, quarantined=bad, ticket=raw.get("ticket"),
+                require=[[k.lower() for k in group] for group in raw.get("require", [])],
             )
         self._kw_rx = {a.id: [(k, _phrase_regex(k)) for k in a.keywords] for a in self.articles.values()}
+        self._anchor_rx = {a.id: [[_phrase_regex(k) for k in g] for g in a.require] for a in self.articles.values()}
 
     def get(self, article_id: str) -> Article | None:
         return self.articles.get(article_id)
 
     def retrieve(self, text: str, category: str | None) -> list[RetrievalHit]:
         """Score every article. confidence = 1 - 0.5^hits (+bonus if category agrees).
+
+        An article is only ELIGIBLE if every one of its anchor groups matches: generic
+        words ("dropping", "printer") can raise a score but can never pick an article
+        on their own. Ineligible hits are returned too, so the trace can say why.
 
         Simple and fully explainable: with 8 short articles, keyword evidence that a
         reviewer can read on the dashboard beats an opaque embedding score.
@@ -114,10 +126,13 @@ class KnowledgeBase:
             if category and art.category == category:
                 conf += self.category_bonus
             if conf > 0:
-                hits.append(RetrievalHit(art, round(min(conf, 1.0), 3), matched))
-        hits.sort(key=lambda h: h.confidence, reverse=True)
+                missing = next((art.require[i] for i, group in enumerate(self._anchor_rx[art.id])
+                                if not any(rx.search(low) for rx in group)), None)
+                hits.append(RetrievalHit(art, round(min(conf, 1.0), 3), matched, missing))
+        hits.sort(key=lambda h: (h.eligible, h.confidence), reverse=True)
         return hits
 
     def best(self, text: str, category: str | None) -> RetrievalHit | None:
+        """Best ELIGIBLE hit, else the best ineligible one (for the decision trace)."""
         hits = self.retrieve(text, category)
         return hits[0] if hits else None

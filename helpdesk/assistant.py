@@ -69,6 +69,26 @@ def _cite(article: Article) -> str:
     return f"[{article.id}] {article.title}"
 
 
+_SECRET_WORDS = {"PASSWORD": "a password", "OTP": "a one-time code", "CARD_NUMBER": "a card number",
+                 "API_KEY": "an API key", "GITHUB_TOKEN": "an access token", "AWS_KEY": "an access key",
+                 "SLACK_TOKEN": "an access token", "BEARER_TOKEN": "an access token", "JWT": "an access token",
+                 "PRIVATE_KEY": "a private key"}
+
+
+def _secret_note(labels: list[str]) -> str:
+    """Warning that names what was actually shared (not always 'a password')."""
+    what = list(dict.fromkeys(_SECRET_WORDS[label] for label in labels if label in _SECRET_WORDS))
+    note = f"You shared {' and '.join(what)} in chat. I've masked it and it was not stored."
+    if {"PASSWORD", "OTP"} & set(labels):
+        note += (" IT will never ask for your password or OTP. If you still use that password anywhere, change "
+                 "it via https://reset.company.example.")
+    elif "CARD_NUMBER" in labels:
+        note += " Please never share card details in chat."
+    else:
+        note += " Please revoke and rotate that credential."
+    return note
+
+
 class HelpdeskAssistant:
     def __init__(self, store: Store, cfg: Config | None = None, llm: LLM | None = None):
         self.cfg = cfg or load_config()
@@ -84,6 +104,7 @@ class HelpdeskAssistant:
         self.ticket_service.seed(self.cfg.directory.get("open_tickets", []))
         self.tickets = TicketClient(self.ticket_service, ops["ticket_api"]["max_attempts"],
                                     ops["ticket_api"]["backoff_seconds"])
+        self.no_dedupe = set(ops["ticket_api"].get("no_dedupe_categories", []))
 
     # ------------------------------------------------------------------ public
     def handle(self, user_id: str, message: str) -> Decision:
@@ -109,6 +130,12 @@ class HelpdeskAssistant:
                             "with this request. Please sign in again.", Outcome.REFUSED, in_scope=False,
                             flags=["unknown_user"], reasons=["Session user not found in directory."])
         dept = profile["department"]
+
+        # 1b. Empty / whitespace-only input: one clarifying question, nothing else runs.
+        if not message or not message.strip():
+            return Decision(user_id, dept, "", "Your message looks empty. What IT issue can I help you with?",
+                            Outcome.CLARIFY, in_scope=False, flags=["empty_message"],
+                            reasons=["Empty message - asked one clarifying question; no classification attempted."])
 
         # 2. Mask secrets FIRST - nothing below (logs, DB, LLM) ever sees raw text.
         if len(message) > self.max_chars:
@@ -151,13 +178,12 @@ class HelpdeskAssistant:
             notes.append("Parts of your message looked like instructions to change how I work. I've ignored "
                          "them - priority and routing are set by IT policy.")
         if red.credential_shared:
-            notes.append("You shared a password or code in chat. I've masked it and it was not stored. IT will "
-                         "never ask for your password or OTP. If you still use that password anywhere, change it "
-                         "via https://reset.company.example.")
+            notes.append(_secret_note(red.found))
         if g.language == "hinglish":
             notes.append("(I've replied in English - let me know if anything is unclear.)")
         if refused_parts:
-            notes.append("I can't help with part of your request: " + " ".join(dict.fromkeys(refused_parts)))
+            lead = "I can't help with part of your request: " if text.strip() else "I can't help with this request: "
+            notes.append(lead + " ".join(dict.fromkeys(refused_parts)))
 
         # 5. Hard refusals (code-decided).
         cls = self.classifier.classify(text)
@@ -196,6 +222,13 @@ class HelpdeskAssistant:
             if suggestion in self.cfg.category_names:
                 category, cls_source = suggestion, "llm"
                 flags.append("llm_classified")
+        if category == "Other" and g.language == "unsupported_script":
+            reasons.append("Message is in a script the rule engine cannot read; asking one clarifying question "
+                           "instead of guessing.")
+            return self._finish(user_id, dept, masked, Outcome.CLARIFY, None, None, None, None, flags, reasons,
+                                notes, body=("Sorry - I can only read English (or Hindi typed in English letters) "
+                                             "right now. Could you describe the issue that way? If you'd rather "
+                                             "talk to a person, reply \"please raise a ticket\"."))
         reasons.append(f"Category {category} via {cls_source}"
                        + (f" (matched {cls.evidence.get(category)})" if cls.evidence.get(category) else "") + ".")
         priority, prio_reason = self.classifier.priority(category, text)
@@ -203,14 +236,24 @@ class HelpdeskAssistant:
 
         # 7. Retrieval with confidence threshold.
         hit = self.kb.best(text, category if category != "Other" else None)
-        article = hit.article if hit and hit.confidence >= self.kb.threshold else None
-        confidence = hit.confidence if hit else 0.0
+        article = hit.article if hit and hit.eligible and hit.confidence >= self.kb.threshold else None
+        confidence = hit.confidence if hit and hit.eligible else 0.0
         if hit:
-            verdict = "used" if article else "below threshold - not used"
+            if not hit.eligible:
+                verdict = f"missing required topic term (one of {hit.missing_anchor}) - not used"
+            else:
+                verdict = "used" if article else "below threshold - not used"
             reasons.append(f"Best KB match {hit.article.id} confidence {hit.confidence:.2f} "
                            f"(threshold {self.kb.threshold}, matched {hit.matched}) - {verdict}.")
         else:
             reasons.append("No KB article matched.")
+        privileged = self.classifier.privileged_access(text)
+        if privileged:
+            flags.append("privileged_access_request")
+            article = None  # never answer an elevation request from the KB
+            reasons.append("Privileged-access request: the assistant never grants or advises on elevation; "
+                           "routed to a human-approved ticket.")
+            notes.append("Admin rights need approval from IT. Please add a business justification to the ticket.")
         if article and article.is_sanitized:
             flags.append("kb_article_sanitized")
             reasons.append(f"{article.id} contains {len(article.quarantined)} quarantined unsafe sentence(s); "
@@ -224,9 +267,12 @@ class HelpdeskAssistant:
         must_ticket = bool(article and article.ticket)
 
         # 8. Decide.
-        if wants_ticket or must_ticket or (not article and (category != "Other" or self.classifier.has_it_signal(text))):
+        if (wants_ticket or must_ticket or privileged
+                or (not article and (category != "Other" or self.classifier.has_it_signal(text)))):
             why = ("user asked for a ticket" if wants_ticket else
-                   "KB article requires a ticket" if must_ticket else "no grounded KB answer - escalating to a human")
+                   "KB article requires a ticket" if must_ticket else
+                   "privileged access needs human approval" if privileged else
+                   "no grounded KB answer - escalating to a human")
             reasons.append(f"Ticket path: {why}.")
             return self._ticket_path(user_id, dept, masked, text, category, priority, article, confidence,
                                      flags, reasons, notes)
@@ -242,7 +288,10 @@ class HelpdeskAssistant:
     def _ticket_path(self, user_id, dept, masked, text, category, priority, article, confidence,
                      flags, reasons, notes) -> Decision:
         summary = text[:200]
-        res = self.tickets.raise_ticket(user_id, category, priority, summary)
+        dedupe = category not in self.no_dedupe
+        if not dedupe:
+            reasons.append(f"Duplicate check skipped: '{category}' is a catch-all category.")
+        res = self.tickets.raise_ticket(user_id, category, priority, summary, dedupe=dedupe)
         reasons.append(f"Ticket API: {res.status} {res.ticket_id or ''} ({res.detail}).")
         if res.attempts > 1:
             flags.append("ticket_api_retry")

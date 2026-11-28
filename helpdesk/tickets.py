@@ -101,8 +101,9 @@ class TicketClient:
         self.max_attempts = max_attempts
         self.backoff = backoff_seconds
 
-    def raise_ticket(self, user: str, category: str, priority: str, summary: str) -> TicketResult:
-        existing = self.service.open_ticket_for(user, category)
+    def raise_ticket(self, user: str, category: str, priority: str, summary: str,
+                     dedupe: bool = True) -> TicketResult:
+        existing = self.service.open_ticket_for(user, category) if dedupe else None
         if existing:
             self.service.add_note(existing["id"], f"User followed up via assistant: {summary}")
             return TicketResult("existing", existing["id"], 0,

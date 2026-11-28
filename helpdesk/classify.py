@@ -33,6 +33,10 @@ class Classifier:
         self._ticket_req = [re.compile(x, re.I) for x in cfg.rules["ticket_request_patterns"]]
         self._prio_req = [re.compile(x, re.I) for x in cfg.rules["user_priority_requests"]]
         self._it_words = [_rx(w) for w in cfg.rules.get("it_signal_words", [])]
+        self._privileged = [re.compile(x, re.I) for x in cfg.rules.get("privileged_access_patterns", [])]
+
+    def privileged_access(self, text: str) -> bool:
+        return any(rx.search(text) for rx in self._privileged)
 
     def classify(self, text: str) -> Classification:
         low = text.lower()
