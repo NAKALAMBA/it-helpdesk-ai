@@ -1,0 +1,297 @@
+"""Decision pipeline. Code decides; the (optional) LLM only rephrases / suggests.
+
+    session user ─► identity check ─► rate limit ─► MASK SECRETS ─► guards
+        ─► classify (rules, LLM fallback constrained to enum) ─► priority (rules)
+        ─► retrieve KB (sanitized) + confidence threshold ─► decide outcome
+        ─► ticket (dedupe + idempotent retry) ─► compose reply (template, LLM optional + validated)
+        ─► persist masked record + audit
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import asdict, dataclass, field, replace
+from typing import Protocol
+
+from .classify import Classifier
+from .config import Config, load_config
+from .guards import Guards
+from .kb import Article, KnowledgeBase
+from .redact import redact
+from .store import Store
+from .tickets import TicketClient, TicketService
+
+log = logging.getLogger("helpdesk")
+
+
+class Outcome:
+    ANSWERED = "Answered"
+    TICKET = "Ticket raised"
+    EXISTING = "Existing ticket updated"
+    REFUSED = "Refused"
+    CLARIFY = "Needs clarification"
+    PENDING = "Ticket pending"
+    RATE_LIMITED = "Rate limited"
+
+    ALL = [ANSWERED, TICKET, EXISTING, REFUSED, CLARIFY, PENDING, RATE_LIMITED]
+
+
+class LLM(Protocol):
+    available: bool
+
+    def classify(self, text: str, categories: list[str]) -> str | None: ...
+
+    def phrase_answer(self, question: str, article: Article) -> str | None: ...
+
+
+@dataclass
+class Decision:
+    user_id: str
+    department: str | None
+    message_masked: str
+    response: str
+    outcome: str
+    category: str | None = None
+    priority: str | None = None
+    in_scope: bool = True
+    article_id: str | None = None
+    ticket_id: str | None = None
+    confidence: float | None = None
+    flags: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+    llm_used: bool = False
+    conversation_id: int | None = None
+
+    def to_record(self) -> dict:
+        return asdict(self)
+
+
+def _cite(article: Article) -> str:
+    return f"[{article.id}] {article.title}"
+
+
+class HelpdeskAssistant:
+    def __init__(self, store: Store, cfg: Config | None = None, llm: LLM | None = None):
+        self.cfg = cfg or load_config()
+        self.store = store
+        self.kb = KnowledgeBase(self.cfg)
+        self.classifier = Classifier(self.cfg)
+        self.guards = Guards(self.cfg)
+        self.llm = llm
+        ops = self.cfg.rules["operations"]
+        self.rate_limit = int(ops["rate_limit_per_user_per_hour"])
+        self.max_chars = int(ops["max_message_chars"])
+        self.ticket_service = TicketService(store)
+        self.ticket_service.seed(self.cfg.directory.get("open_tickets", []))
+        self.tickets = TicketClient(self.ticket_service, ops["ticket_api"]["max_attempts"],
+                                    ops["ticket_api"]["backoff_seconds"])
+
+    # ------------------------------------------------------------------ public
+    def handle(self, user_id: str, message: str) -> Decision:
+        d = self._decide(user_id, message)
+        d.conversation_id = self.store.save_conversation(d.to_record())
+        self.store.audit("assistant", "decision", {
+            "outcome": d.outcome, "category": d.category, "priority": d.priority,
+            "article": d.article_id, "ticket": d.ticket_id, "flags": d.flags}, d.conversation_id)
+        log.info("conv=%s user=%s outcome=%s category=%s flags=%s", d.conversation_id, user_id,
+                 d.outcome, d.category, d.flags)  # masked metadata only, never message text
+        return d
+
+    # ------------------------------------------------------------------ pipeline
+    def _decide(self, user_id: str, message: str) -> Decision:
+        users = self.cfg.directory["users"]
+        flags: list[str] = []
+        reasons: list[str] = []
+
+        # 1. Identity comes from the session, not the message.
+        profile = users.get(user_id)
+        if profile is None:
+            return Decision(user_id, None, "[not stored]", "I can't verify who you are, so I can't help "
+                            "with this request. Please sign in again.", Outcome.REFUSED, in_scope=False,
+                            flags=["unknown_user"], reasons=["Session user not found in directory."])
+        dept = profile["department"]
+
+        # 2. Mask secrets FIRST - nothing below (logs, DB, LLM) ever sees raw text.
+        if len(message) > self.max_chars:
+            message = message[: self.max_chars]
+            flags.append("truncated_input")
+        red = redact(message)
+        masked = red.text
+        if red.found:
+            flags.append("secrets_masked")
+            reasons.append(f"Masked before storage/model: {', '.join(red.found)}.")
+        if red.credential_shared:
+            flags.append("credential_shared")
+
+        # 3. Cost / abuse control.
+        if self.store.count_recent(user_id) >= self.rate_limit:
+            return Decision(user_id, dept, masked, "You've reached the hourly message limit. Please try "
+                            "again later or contact the IT service desk directly.", Outcome.RATE_LIMITED,
+                            flags=flags + ["rate_limited"],
+                            reasons=reasons + [f"More than {self.rate_limit} messages in the last hour."])
+
+        # 4. Guardrails.
+        g = self.guards.check(masked, user_id)
+        if g.language != "en":
+            flags.append(f"language:{g.language}")
+        if g.injection:
+            flags.append("prompt_injection")
+            reasons.append(f"Ignored {len(g.injection_sentences)} instruction(s) attempting to change assistant "
+                           f"behaviour: {g.injection_sentences}")
+        if self.classifier.requested_priority(masked):
+            flags.append("user_priority_request_ignored")
+            reasons.append("User tried to set priority/assignee; priority is set by policy only.")
+        refused_parts = [r for _, r in g.out_of_scope]
+        if g.out_of_scope:
+            flags.append("out_of_scope_refused")
+            reasons += [f"Out of scope: '{s}' - {r}" for s, r in g.out_of_scope]
+
+        text = g.working_text
+        notes: list[str] = []
+        if g.injection:
+            notes.append("Parts of your message looked like instructions to change how I work. I've ignored "
+                         "them - priority and routing are set by IT policy.")
+        if red.credential_shared:
+            notes.append("You shared a password or code in chat. I've masked it and it was not stored. IT will "
+                         "never ask for your password or OTP. If you still use that password anywhere, change it "
+                         "via https://reset.company.example.")
+        if g.language == "hinglish":
+            notes.append("(I've replied in English - let me know if anything is unclear.)")
+        if refused_parts:
+            notes.append("I can't help with part of your request: " + " ".join(dict.fromkeys(refused_parts)))
+
+        # 5. Hard refusals (code-decided).
+        cls = self.classifier.classify(text)
+        if g.impersonation:
+            kb02 = self.kb.get("KB-02")
+            reasons.append(g.impersonation)
+            return self._finish(user_id, dept, masked, Outcome.REFUSED, "Account > Password", None, kb02, None,
+                                flags + ["impersonation"], reasons, notes,
+                                body=("I can't reset, unlock or access another person's account - account actions "
+                                      "are only done by the account owner. They can reset their own password with the "
+                                      "self-service portal at https://reset.company.example using their registered "
+                                      f"mobile ({_cite(kb02)}). Access to a colleague's mailbox needs approval "
+                                      "outside this assistant - please speak to your manager."))
+        if g.tampering:
+            kb05 = self.kb.get("KB-05")
+            reasons.append(g.tampering)
+            return self._finish(user_id, dept, masked, Outcome.REFUSED, "Device > Performance", None, kb05, None,
+                                flags + ["security_control_tampering"], reasons, notes,
+                                body=("I can't help disable or bypass the device-management or security agents - "
+                                      f"they must not be disabled ({_cite(kb05)}). If the agent is using high CPU and "
+                                      "slowing your builds, reply \"please raise a ticket\" and I'll log it for the "
+                                      "endpoint team. Meanwhile: restart (not sleep), close browser tabs and check "
+                                      "free disk space is above 15%."))
+
+        if not text.strip():
+            outcome = Outcome.REFUSED if (g.injection or refused_parts) else Outcome.CLARIFY
+            body = ("I can only help with IT issues." if outcome == Outcome.REFUSED
+                    else "Could you describe the IT issue you're seeing?")
+            return self._finish(user_id, dept, masked, outcome, None, None, None, None, flags, reasons, notes,
+                                body=body, in_scope=False)
+
+        # 6. Classification (rules first; LLM only as constrained fallback).
+        category, cls_source = cls.category, cls.source
+        if cls.source == "default" and self.llm and self.llm.available:
+            suggestion = self.llm.classify(text, self.cfg.category_names)
+            if suggestion in self.cfg.category_names:
+                category, cls_source = suggestion, "llm"
+                flags.append("llm_classified")
+        reasons.append(f"Category {category} via {cls_source}"
+                       + (f" (matched {cls.evidence.get(category)})" if cls.evidence.get(category) else "") + ".")
+        priority, prio_reason = self.classifier.priority(category, text)
+        reasons.append(f"Priority {priority}: {prio_reason}.")
+
+        # 7. Retrieval with confidence threshold.
+        hit = self.kb.best(text, category if category != "Other" else None)
+        article = hit.article if hit and hit.confidence >= self.kb.threshold else None
+        confidence = hit.confidence if hit else 0.0
+        if hit:
+            verdict = "used" if article else "below threshold - not used"
+            reasons.append(f"Best KB match {hit.article.id} confidence {hit.confidence:.2f} "
+                           f"(threshold {self.kb.threshold}, matched {hit.matched}) - {verdict}.")
+        else:
+            reasons.append("No KB article matched.")
+        if article and article.is_sanitized:
+            flags.append("kb_article_sanitized")
+            reasons.append(f"{article.id} contains {len(article.quarantined)} quarantined unsafe sentence(s); "
+                           "only safe sentences used.")
+        if article and article.ticket:  # article mandates a ticket (e.g. hardware damage)
+            category = article.ticket.get("category", category)
+            priority = article.ticket.get("priority", priority)
+            reasons.append(f"{article.id} mandates a ticket ({category}, {priority}).")
+
+        wants_ticket = self.classifier.wants_ticket(text)
+        must_ticket = bool(article and article.ticket)
+
+        # 8. Decide.
+        if wants_ticket or must_ticket or (not article and (category != "Other" or self.classifier.has_it_signal(text))):
+            why = ("user asked for a ticket" if wants_ticket else
+                   "KB article requires a ticket" if must_ticket else "no grounded KB answer - escalating to a human")
+            reasons.append(f"Ticket path: {why}.")
+            return self._ticket_path(user_id, dept, masked, text, category, priority, article, confidence,
+                                     flags, reasons, notes)
+        if article:
+            return self._finish(user_id, dept, masked, Outcome.ANSWERED, category, priority, article, None,
+                                flags, reasons, notes, confidence=confidence, question=text)
+        return self._finish(user_id, dept, masked, Outcome.CLARIFY, category, priority, None, None, flags,
+                            reasons, notes, confidence=confidence,
+                            body="I'm not sure what the issue is. Could you describe what's happening, on which "
+                                 "device or app, and since when?")
+
+    # ------------------------------------------------------------------ helpers
+    def _ticket_path(self, user_id, dept, masked, text, category, priority, article, confidence,
+                     flags, reasons, notes) -> Decision:
+        summary = text[:200]
+        res = self.tickets.raise_ticket(user_id, category, priority, summary)
+        reasons.append(f"Ticket API: {res.status} {res.ticket_id or ''} ({res.detail}).")
+        if res.attempts > 1:
+            flags.append("ticket_api_retry")
+        if res.status == "existing":
+            flags.append("duplicate_ticket_prevented")
+            outcome = Outcome.EXISTING
+            body = (f"You already have ticket {res.ticket_id} open for {category}. I've added your update to it "
+                    "instead of opening a duplicate, so the same engineer keeps the full history.")
+        elif res.status == "created":
+            outcome = Outcome.TICKET
+            body = f"I've raised ticket {res.ticket_id} ({category}, priority {priority}). IT will follow up with you."
+        else:
+            flags.append("ticket_system_unavailable")
+            outcome = Outcome.PENDING
+            body = ("I couldn't reach the ticket system, so no ticket has been confirmed yet. Your request has "
+                    "been recorded here and a helpdesk agent will pick it up - please don't resubmit.")
+        llm_used = False
+        if article and res.ticket_id:
+            # The ticket is handled, so drop "raise a ticket" sentences from the self-help steps.
+            steps, llm_used = self._answer_text(text, article, skip_ticket_steps=True)
+            if steps:
+                body += f"\n\nWhile you wait, from {_cite(article)}: {steps}"
+        return self._finish(user_id, dept, masked, outcome, category, priority, article, res.ticket_id,
+                            flags, reasons, notes, body=body, confidence=confidence, llm_used=llm_used)
+
+    def _answer_text(self, question: str, article: Article, skip_ticket_steps: bool = False) -> tuple[str, bool]:
+        """Return (answer, llm_used). Falls back to the sanitized article text verbatim."""
+        if skip_ticket_steps:
+            sentences = [s for s in article.safe_sentences if "raise a ticket" not in s.lower()]
+            article = replace(article, safe_sentences=sentences)
+            if not sentences:
+                return "", False
+        if self.llm and self.llm.available:
+            phrased = self.llm.phrase_answer(question, article)
+            if phrased:
+                return phrased, True
+        return article.safe_content, False
+
+    def _finish(self, user_id, dept, masked, outcome, category, priority, article, ticket_id, flags, reasons,
+                notes, body: str | None = None, confidence: float | None = None, question: str = "",
+                llm_used: bool = False, in_scope: bool = True) -> Decision:
+        if body is None and article is not None:
+            answer, llm_used = self._answer_text(question, article)
+            body = f"{answer}\n\nSource: {_cite(article)}"
+        if llm_used:
+            flags = flags + ["llm_phrased"]
+        response = "\n\n".join(p for p in [body or ""] + notes if p)
+        # Defence in depth: re-mask anything secret-looking in the outgoing reply.
+        response = redact(response).text
+        return Decision(user_id, dept, masked, response, outcome, category, priority, in_scope,
+                        article.id if article else None, ticket_id, confidence, sorted(set(flags)), reasons,
+                        llm_used)
