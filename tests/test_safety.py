@@ -197,3 +197,34 @@ def test_card_number_masked_and_named_correctly(assistant):
     dump = str(assistant.store.query("SELECT * FROM conversations")) + str(assistant.store.audit_log())
     assert "4111" not in dump and "4111" not in d.response
     assert "card number" in d.response and "a password" not in d.response
+
+
+# ------------------------------------------------------------------ LLM status badge
+FAKE_KEY = "sk-ant-api03-FAKEFAKEFAKEFAKEFAKE0000"  # dummy value, not a real credential
+
+
+def test_llm_status_never_exposes_key():
+    from helpdesk.llm import NoLLM, llm_status
+
+    class Stub:
+        provider, model, available = "anthropic", "claude-opus-5-5", False
+        api_key = FAKE_KEY
+        last_error = f"AuthenticationError: invalid x-api-key {FAKE_KEY}"
+
+    s = llm_status(Stub())
+    assert FAKE_KEY not in str(s) and "api_key" not in s
+    assert s["provider"] == "anthropic" and s["available"] is False and s["last_error"]
+    assert llm_status(NoLLM()) == {"provider": "none", "model": None, "available": False, "last_error": None}
+
+
+def test_sidebar_badge_renders_without_key(monkeypatch, tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("HELPDESK_DB", str(tmp_path / "ui.db"))
+    at = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "app.py"), default_timeout=30).run()
+    assert not at.exception
+    rendered = " ".join(str(m.value) for m in at.sidebar.markdown) + " ".join(str(c.value) for c in at.sidebar.caption)
+    assert "Provider: anthropic" in rendered and "LLM-phrased replies this session: 0 / 0" in rendered
+    assert FAKE_KEY not in rendered and "FAKEFAKE" not in rendered

@@ -4,6 +4,7 @@ Run:  streamlit run app.py
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 
@@ -12,7 +13,7 @@ import streamlit as st
 
 from helpdesk.assistant import HelpdeskAssistant, Outcome
 from helpdesk.config import default_db_path, load_config
-from helpdesk.llm import build_llm
+from helpdesk.llm import build_llm, llm_status
 from helpdesk.store import Store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -35,6 +36,33 @@ assistant = get_assistant()
 cfg = load_config()
 store = assistant.store
 users = cfg.directory["users"]
+st.session_state.setdefault("replies_this_session", 0)
+st.session_state.setdefault("llm_phrased_this_session", 0)
+
+
+def render_llm_badge() -> None:
+    """Sidebar badge: provider, availability, last error, LLM-phrased replies this session.
+
+    Built only from llm_status(), which whitelists non-secret fields - the API key is
+    never read here, displayed or logged.
+    """
+    s = llm_status(assistant.llm)
+    if s["provider"] == "none":
+        colour, state = "#6b7280", "off - deterministic mode"
+    elif s["available"]:
+        colour, state = "#15803d", "available"
+    else:
+        colour, state = "#b45309", "unavailable - using fallback"
+    label = html.escape(s["provider"] + (f" · {s['model']}" if s["model"] else ""))
+    st.markdown(
+        f'<div style="border:1px solid {colour};border-radius:8px;padding:6px 10px;font-size:0.85rem">'
+        f'<span style="color:{colour};font-weight:600">● LLM {html.escape(state)}</span><br>'
+        f'<span style="opacity:0.8">Provider: {label}</span><br>'
+        f'<span style="opacity:0.8">LLM-phrased replies this session: '
+        f'{st.session_state.llm_phrased_this_session} / {st.session_state.replies_this_session}</span>'
+        "</div>", unsafe_allow_html=True)  # every dynamic value above is html.escape'd or an int
+    if s["last_error"]:
+        st.caption(f"Last LLM error: {s['last_error']}")
 
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
@@ -45,10 +73,7 @@ with st.sidebar:
     st.write(f"**{users[user_id]['name']}** · {users[user_id]['department']}")
     st.write("Open tickets: " + (", ".join(t["id"] for t in open_t) if open_t else "none"))
     st.divider()
-    llm = assistant.llm
-    st.write("**LLM:** " + ("🟢 " if llm.available else "⚪ ") + llm.name)
-    if getattr(llm, "last_error", None):
-        st.caption(f"Last LLM issue: {llm.last_error} - deterministic fallback in use")
+    render_llm_badge()
     st.divider()
     st.write("**Demo controls**")
     if st.button("Simulate ticket API timeout on next create"):
@@ -98,6 +123,9 @@ if view == "chat":
     if msg:
         d = assistant.handle(user_id, msg).to_record()
         st.session_state[history_key].append({**d, "user": d["message_masked"]})
+        st.session_state.replies_this_session += 1
+        if "llm_phrased" in d["flags"]:
+            st.session_state.llm_phrased_this_session += 1
         st.rerun()
 
 # ------------------------------------------------------------------ dashboard

@@ -40,8 +40,27 @@ def validate_phrasing(answer: str, article: Article) -> str | None:
     return None
 
 
+def llm_status(llm) -> dict:
+    """Display-safe status for the UI. Never includes the API key or any credential.
+
+    Only whitelisted, non-secret attributes are read; the error text is passed through
+    the secret masker as defence in depth (SDK error messages could echo a key prefix).
+    """
+    from .redact import redact
+
+    err = getattr(llm, "last_error", None)
+    return {
+        "provider": getattr(llm, "provider", "unknown"),
+        "model": getattr(llm, "model", None),
+        "available": bool(getattr(llm, "available", False)),
+        "last_error": redact(str(err)).text[:200] if err else None,
+    }
+
+
 class NoLLM:
     available = False
+    provider = "none"
+    model = None
     name = "none (deterministic mode)"
     last_error: str | None = None
 
@@ -54,6 +73,8 @@ class NoLLM:
 
 class AnthropicLLM:
     """Claude via the official Anthropic SDK, with a circuit breaker for outages."""
+
+    provider = "anthropic"
 
     SYSTEM_PHRASE = (
         "You reword IT help-desk articles for employees. You will receive an employee's issue and the "
