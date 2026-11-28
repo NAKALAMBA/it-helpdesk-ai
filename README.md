@@ -231,7 +231,9 @@ docs/            screenshots
 
 - Keyword retrieval suits an 8-article KB, but synonyms outside the keyword lists will miss. Embedding retrieval with the same threshold and citation rules is the next step.
 - Rule-based guards can be evaded with heavy paraphrasing or other languages. In those cases the system fails safe: unrecognised requests become tickets for a human, not answers. An LLM-based injection classifier could be added as an *extra* signal, never as the only one.
-- Hinglish is handled because the key words ("laptop", "slow") are English. Fully non-English messages would mostly route to tickets.
+- Non-English input is only partly supported:
+  - **Mostly non-Latin script** (e.g. Devanagari: more than half the letters outside Latin Extended-B): tagged `unsupported_script`. The assistant asks one clarifying question and offers a human ticket rather than guessing (`guards.py`, `assistant.py`). This applies when neither the rules nor the optional LLM fallback found a category.
+  - **Romanised Hindi (Hinglish):** recognised only for the "I've replied in English" note. It is classified correctly only when the key words are English, e.g. "mera *laptop* kal se bahut *slow* chal raha hai". A Hinglish message with no English IT keywords gets no help from the rules.
 - Identity is simulated with a dropdown. Production needs real SSO (Entra ID) and a real ITSM API.
 - The mock ticket API runs in-process, so timeouts are simulated.
 - The assistant cannot check live system status (e.g. whether the printer is actually down). It points to the status page, as the KB says.
