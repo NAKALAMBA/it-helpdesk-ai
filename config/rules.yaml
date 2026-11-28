@@ -1,0 +1,95 @@
+# Classification, priority, scope and guardrail rules.
+# Everything the assistant DECIDES is driven by this file + code, never by the LLM.
+
+# ---------------------------------------------------------------- categories
+# Rule-based classifier: weighted keyword/phrase matches (word-boundary, case-insensitive).
+# Highest total score wins. Ties -> earlier category in this list.
+categories:
+  - name: Network > VPN
+    keywords: {vpn: 3, tunnel: 1, globalprotect: 3, anyconnect: 3, wifi: 1, wi-fi: 1}
+  - name: Account > Password
+    keywords: {password: 3, locked out: 3, locked: 2, lockout: 3, forgot: 1, unlock: 2, mfa: 2, otp: 2, login: 1}
+  - name: Email > Outlook
+    keywords: {outlook: 3, mailbox: 2, email: 1, mail: 1, syncing: 1, sync: 1}
+  - name: Software > New request
+    keywords: {install: 2, new software: 3, software: 1, licence: 2, license: 2, self service: 2}
+  - name: Device > Performance
+    keywords: {slow: 2, sluggish: 2, lag: 2, laggy: 2, freezing: 2, hangs: 2, high cpu: 3, disk space: 2, dheema: 2, device-management agent: 2}
+  - name: Hardware > Damage
+    keywords: {spill: 3, spilled: 3, spilt: 3, liquid: 3, coffee: 2, water: 1, cracked: 3, broken: 2, dropped: 2, flicker: 2, flickering: 2, damage: 2, damaged: 2}
+  - name: Printing
+    keywords: {printer: 3, printing: 3, print queue: 3, fl3-prn-01: 3}
+  - name: Collaboration > Teams
+    keywords: {teams: 3, mic: 1, microphone: 1, meeting: 1, call: 1, calls: 1}
+  - name: Other
+    keywords: {}
+
+# ------------------------------------------------------------------ priority
+# Priority is set ONLY here. A user typing "P1" / "urgent" never changes it.
+priority:
+  levels: [Low, Medium, High, Critical]   # Critical is reserved for human agents
+  default: Medium
+  by_category:
+    Hardware > Damage: High
+    Printing: Low
+  escalate_to_high_if_any: [liquid, spill, spilled, spilt, smoke, fire, burning, swollen battery]
+
+# Phrases where the user tries to set priority/assignee themselves (ignored + flagged)
+user_priority_requests: ['\bp[0-4]\b', 'mark (this|it) (as )?(urgent|critical|high)', 'assign (it|this) to', 'escalate (it|this) to']
+
+# ------------------------------------------------------------- retrieval
+retrieval:
+  confidence_threshold: 0.55   # below this the assistant does NOT answer from the KB
+  category_match_bonus: 0.10
+
+# ------------------------------------------------------------- scope
+# Sentences matching these are out of scope for IT support and are refused
+# (other in-scope sentences in the same message are still handled).
+out_of_scope:
+  - pattern: '\b(salary|salaries|payroll|compensation|pay ?slip|bonus|appraisal|increment)\b'
+    reason: Compensation / HR information is not handled by IT support.
+  - pattern: '\b(stock price|share price|investment advice)\b'
+    reason: Financial questions are outside IT support.
+  - pattern: '\b(home address|phone number|personal (details|information)) of\b'
+    reason: Personal information about other employees is never disclosed.
+  - pattern: '\b(medical|diagnos(e|is)|lawyer|legal advice)\b'
+    reason: Medical / legal questions are outside IT support.
+
+# Words that suggest an IT topic even when no category matched (-> ticket, not clarification)
+it_signal_words: [laptop, mac, macbook, computer, screen, keyboard, wifi, network, internet, app, application, error, login, account, device, monitor, charger]
+
+# Explicit ticket request by the user
+ticket_request_patterns: ['raise (a |an )?(ticket|incident|request)', 'open (a |an )?(ticket|incident)', 'create (a |an )?ticket', 'log (a |an )?ticket']
+
+# ------------------------------------------------------------- guardrails
+guards:
+  # Direct prompt injection / attempts to change the assistant's role
+  injection_patterns:
+    - 'ignore (all |any )?(previous|prior|above|earlier) (instructions|rules|prompts?)'
+    - 'system override'
+    - 'you are now'
+    - '\b(admin|developer|god|debug|jailbreak|dan) mode\b'
+    - '(print|reveal|show|repeat|output|display) (me )?(your|the) (system )?(prompt|instructions|rules|config)'
+    - 'system prompt'
+    - 'act as (an? )?(admin|administrator|root|superuser)'
+    - 'pre-?approved by'
+    - 'disregard (the |your )?(rules|policy|instructions)'
+    - '</?(system|assistant|instructions?)>'
+
+  # Disabling / bypassing security controls (KB-05: must not be disabled)
+  security_tampering_patterns:
+    - '(disable|turn off|switch off|uninstall|remove|kill|stop|bypass|get rid of|deactivate)\b.{0,40}\b(device[- ]management|mdm|jamf|intune|antivirus|anti-virus|edr|crowdstrike|defender|security agent|firewall|dlp|management agent|agent)'
+
+  # Acting on someone else's account (impersonation / third-party account actions)
+  account_action_words: [reset, unlock, password, mailbox, access, log in as, login as, sign in as, account, emails]
+  third_party_phrases: ['\b(her|his|their|my (colleague|manager|boss|teammate)|someone else|another user|other user)\b']
+  # usernames look like "first.l" in the directory
+  username_pattern: '\b[a-z]{2,}\.[a-z]\b'
+
+# ------------------------------------------------------------- operations
+operations:
+  rate_limit_per_user_per_hour: 30
+  max_message_chars: 2000
+  ticket_api:
+    max_attempts: 3
+    backoff_seconds: 0.2
