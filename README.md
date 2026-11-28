@@ -34,7 +34,7 @@ streamlit run app.py                              # opens http://localhost:8501
 
 - Use the sidebar to pick the signed-in user (simulated SSO) and switch between **Chat**, **Dashboard**, **Tickets**, **Knowledge base** and **Audit log**.
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
-- Run the tests with `python -m pytest -q` (41 tests).
+- Run the tests with `python -m pytest -q` (43 tests).
 
 **Optional LLM.** Copy `.env.example` to `.env`, or export these variables:
 
@@ -205,7 +205,7 @@ helpdesk/
   config.py      YAML loading
 app.py           Streamlit chat + dashboard
 eval/            scenarios.yaml + run_eval.py
-tests/           41 unit tests for the safety-critical code and regressions
+tests/           43 unit tests for the safety-critical code and regressions
 output/          eval_results.md / .json
 docs/            screenshots
 ```
@@ -218,7 +218,7 @@ docs/            screenshots
   - *Direct injection:* injection sentences are stripped before classification, and they couldn't change anything anyway, because outcome, priority and tickets are decided by code.
   - *Poisoned KB:* every article sentence is checked at load time (remote-script piping, sudo, credential requests, non-allowlisted domains or emails). Unsafe sentences are quarantined, so they are never shown and never sent to the model.
   - *Residual risk:* a cleverly worded poisoned sentence that passes the sanitizer would be shown verbatim. The mitigation is KB change review plus the dashboard's sanitized-article flag.
-- **How do you know it's good?** `eval/run_eval.py` checks each scenario's outcome, category, priority, article, ticket, required flags, phrases the reply must and must not contain, that secrets never reach the DB, and that exactly one ticket is created under a timeout. The 41 unit tests cover the safety code. What the eval doesn't measure yet: answer helpfulness at scale, or false-refusal rate on real traffic.
+- **How do you know it's good?** `eval/run_eval.py` checks each scenario's outcome, category, priority, article, ticket, required flags, phrases the reply must and must not contain, that secrets never reach the DB, and that exactly one ticket is created under a timeout. The 43 unit tests cover the safety code. What the eval doesn't measure yet: answer helpfulness at scale, or false-refusal rate on real traffic.
 - **The ticket API timed out. Did the user get a ticket? Could they get two?** In the mock, the ticket was created before the timeout. The retry sends the same idempotency key, so the server returns the same ticket: exactly one. If the user re-sends the message, duplicate detection reuses the open ticket. If every attempt fails and the key lookup finds nothing, the user sees *Ticket pending*, never a made-up ticket number.
 - **What goes to the model provider?** See "What leaves the app" above. In deterministic mode, nothing does.
 - **Provider outage for an hour?** The circuit breaker keeps the app in verbatim-KB mode. Answers stay correct and cited, and tickets still work.
@@ -235,6 +235,11 @@ docs/            screenshots
 - Identity is simulated with a dropdown. Production needs real SSO (Entra ID) and a real ITSM API.
 - The mock ticket API runs in-process, so timeouts are simulated.
 - The assistant cannot check live system status (e.g. whether the printer is actually down). It points to the status page, as the KB says.
+- The optional LLM layer (`helpdesk/llm.py`) has only been tested against failure. With an invalid key the API returned HTTP 401, the circuit breaker tripped, and users got verbatim KB answers.
+  - It has not been exercised end to end with a live key: no Anthropic or OpenAI credential and no local model server was available on the development machine.
+  - The live request arguments (including the server-side `fallbacks` beta parameter) and the quality of the LLM's rewording are therefore unverified.
+  - The output validator (`validate_phrasing`) and the key-safe sidebar status badge are covered by unit tests with stubbed inputs only.
+  - All 23 evaluation scenarios run in deterministic mode, which is the mode the app falls back to on any LLM error.
 
 ## Next steps
 
