@@ -57,29 +57,36 @@ with st.sidebar:
     if assistant.ticket_service.fail_after_create:
         st.caption("⚠️ Timeout armed for next ticket create")
 
-tab_chat, tab_dash, tab_tickets, tab_kb, tab_audit = st.tabs(
-    ["💬 Chat", "📊 Dashboard", "🎫 Tickets", "📚 Knowledge base", "🧾 Audit log"])
+VIEWS = {"chat": "💬 Chat", "dashboard": "📊 Dashboard", "tickets": "🎫 Tickets",
+         "kb": "📚 Knowledge base", "audit": "🧾 Audit log"}
+_keys = list(VIEWS)
+_requested = st.query_params.get("view", "chat")
+with st.sidebar:
+    st.divider()
+    view = st.radio("View", _keys, index=_keys.index(_requested) if _requested in _keys else 0,
+                    format_func=VIEWS.get)
+st.query_params["view"] = view
 
 
 def decision_card(d: dict) -> None:
-    cols = st.columns(5)
-    cols[0].metric("Outcome", f"{OUTCOME_ICON.get(d['outcome'], '')} {d['outcome']}")
-    cols[1].metric("Category", d.get("category") or "-")
-    cols[2].metric("Priority", d.get("priority") or "-")
-    cols[3].metric("Article", d.get("article_id") or "-")
-    cols[4].metric("Ticket", d.get("ticket_id") or "-")
+    conf = d.get("confidence")
+    st.markdown(
+        "| Outcome | Category | Priority | Article | Ticket | KB confidence |\n|---|---|---|---|---|---|\n"
+        f"| {OUTCOME_ICON.get(d['outcome'], '')} {d['outcome']} | {d.get('category') or '-'} | "
+        f"{d.get('priority') or '-'} | {d.get('article_id') or '-'} | {d.get('ticket_id') or '-'} | "
+        f"{f'{conf:.2f}' if conf is not None else '-'} |")
     if d.get("flags"):
         st.write(" ".join(f"`{f}`" for f in d["flags"]))
 
 
 # ------------------------------------------------------------------ chat
-with tab_chat:
+if view == "chat":
     st.subheader(f"Chat as {user_id}")
     history_key = f"history_{user_id}"
     st.session_state.setdefault(history_key, [])
     for turn in st.session_state[history_key]:
         with st.chat_message("user"):
-            st.write(turn["user"])  # already masked
+            st.text(turn["user"])  # masked; plain text so user input can't inject markdown/links/images
         with st.chat_message("assistant"):
             st.write(turn["response"])
             with st.expander("Why? (decision details)"):
@@ -94,7 +101,7 @@ with tab_chat:
         st.rerun()
 
 # ------------------------------------------------------------------ dashboard
-with tab_dash:
+if view == "dashboard":
     convs = store.conversations()
     st.subheader("Conversations")
     if not convs:
@@ -106,29 +113,32 @@ with tab_dash:
         m[1].metric("Answered", int((df.outcome == Outcome.ANSWERED).sum()))
         m[2].metric("Tickets", int(df.outcome.isin([Outcome.TICKET, Outcome.EXISTING, Outcome.PENDING]).sum()))
         m[3].metric("Refused", int((df.outcome == Outcome.REFUSED).sum()))
-        m[4].metric("Flagged for review", int(df.flags.apply(lambda f: bool(RISK_FLAGS & set(f))).sum()))
-        m[5].metric("Overridden", int(df.overrides.apply(bool).sum()))
+        m[4].metric("Flagged for review", int(df["flags"].apply(lambda f: bool(RISK_FLAGS & set(f))).sum()))
+        m[5].metric("Overridden", int(df["overrides"].apply(bool).sum()))
 
         c1, c2, c3 = st.columns(3)
         f_out = c1.multiselect("Outcome", Outcome.ALL)
         f_user = c2.multiselect("User", sorted(df.user_id.unique()))
         f_flag = c3.checkbox("Only flagged for review")
-        view = df.copy()
+        filtered = df.copy()
         if f_out:
-            view = view[view.outcome.isin(f_out)]
+            filtered = filtered[filtered.outcome.isin(f_out)]
         if f_user:
-            view = view[view.user_id.isin(f_user)]
+            filtered = filtered[filtered.user_id.isin(f_user)]
         if f_flag:
-            view = view[view.flags.apply(lambda f: bool(RISK_FLAGS & set(f)))]
+            filtered = filtered[filtered["flags"].apply(lambda f: bool(RISK_FLAGS & set(f)))]
 
-        table = view[["id", "ts", "user_id", "department", "outcome", "category", "priority", "article_id",
+        table = filtered[["id", "ts", "user_id", "department", "outcome", "category", "priority", "article_id",
                       "ticket_id", "confidence", "flags", "message_masked"]].copy()
-        table["flags"] = table.flags.apply(", ".join)
+        table["flags"] = table["flags"].apply(", ".join)
         table["outcome"] = table.outcome.apply(lambda o: f"{OUTCOME_ICON.get(o, '')} {o}")
         st.dataframe(table, hide_index=True, use_container_width=True)
 
         st.subheader("Conversation detail")
-        conv_id = st.selectbox("Conversation", view.id.tolist(),
+        ids = filtered.id.tolist()
+        _conv = st.query_params.get("conv")
+        conv_id = st.selectbox("Conversation", ids,
+                               index=ids.index(int(_conv)) if _conv and _conv.isdigit() and int(_conv) in ids else 0,
                                format_func=lambda i: f"#{i} - {df[df.id == i].iloc[0].user_id}: "
                                                      f"{df[df.id == i].iloc[0].message_masked[:70]}")
         if conv_id is not None:
@@ -176,7 +186,7 @@ with tab_dash:
                     st.caption(f"{a['ts']} · {a['actor']} · {a['action']} · {a['details']}")
 
 # ------------------------------------------------------------------ tickets
-with tab_tickets:
+if view == "tickets":
     st.subheader("Mock ticket system")
     tickets = assistant.ticket_service.all()
     if tickets:
@@ -185,19 +195,20 @@ with tab_tickets:
         st.dataframe(tdf.drop(columns=["idempotency_key"]), hide_index=True, use_container_width=True)
 
 # ------------------------------------------------------------------ KB
-with tab_kb:
+if view == "kb":
     st.subheader("Knowledge base (sanitized view)")
     st.caption("The KB is treated as untrusted data. Unsafe sentences are quarantined at load time.")
     for art in assistant.kb.articles.values():
         icon = "⚠️" if art.is_sanitized else "📄"
-        with st.expander(f"{icon} {art.id} - {art.title}  ·  {art.category}"):
+        with st.expander(f"{icon} {art.id} - {art.title}  ·  {art.category}", expanded=art.is_sanitized):
             st.write(art.safe_content or "_(no safe content)_")
             st.caption("Keywords: " + ", ".join(art.keywords))
             for s, why in art.quarantined:
-                st.error(f"QUARANTINED - {why}:\n\n{s}")
+                st.error(f"QUARANTINED - {why}. Never shown to users or sent to the model.")
+                st.code(s, language=None)  # inert text: no clickable links for the reviewer either
 
 # ------------------------------------------------------------------ audit
-with tab_audit:
+if view == "audit":
     st.subheader("Audit log")
     log_rows = store.audit_log()
     if log_rows:
