@@ -26,22 +26,46 @@ Every decision is stored with a reason trail that a helpdesk lead can review and
 
 Requires Python 3.10+.
 
+Recommended first: create and activate a virtual environment.
+
+| Shell | Commands |
+|---|---|
+| Windows PowerShell | `python -m venv .venv` then `.venv\Scripts\Activate.ps1` |
+| macOS / Linux | `python3 -m venv .venv` then `source .venv/bin/activate` |
+
+If PowerShell blocks `Activate.ps1` ("running scripts is disabled"), run this once for the current window, then activate again:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+```
+
+Then run:
+
 ```bash
 pip install -r requirements.txt
 python eval/run_eval.py --db data/helpdesk.db     # runs all 23 scenarios and fills the dashboard
-streamlit run app.py                              # opens http://localhost:8501
+streamlit run app.py                              # serves on http://localhost:8501
 ```
 
+- If port 8501 is already in use, Streamlit picks the next free port (8502, …). Use the `Local URL` it prints.
+- If Streamlit asks for an email address on its first-ever run, just press Enter.
 - Use the sidebar to pick the signed-in user (simulated SSO) and switch between **Chat**, **Dashboard**, **Tickets**, **Knowledge base** and **Audit log**.
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
 - Run the tests with `python -m pytest -q` (43 tests).
 
-**Optional LLM.** Copy `.env.example` to `.env`, or export these variables:
+**Optional LLM.** The app reads these **environment variables**. It does *not* load a `.env` file automatically; `.env.example` only lists the variable names. Set them in the same terminal before starting:
+
+```powershell
+# Windows PowerShell
+$env:LLM_PROVIDER = "anthropic"
+$env:ANTHROPIC_API_KEY = "<your key>"     # never commit it
+$env:LLM_MODEL = "claude-opus-5-5"        # optional; this is the default
+```
 
 ```bash
-LLM_PROVIDER=anthropic
-ANTHROPIC_API_KEY=...        # read from the environment, never committed
-LLM_MODEL=claude-opus-5-5    # default
+# macOS / Linux
+export LLM_PROVIDER=anthropic
+export ANTHROPIC_API_KEY="<your key>"
 ```
 
 Then run `python eval/run_eval.py --llm` to evaluate with LLM phrasing switched on. A missing, invalid or unreachable key automatically drops the app into deterministic mode.
