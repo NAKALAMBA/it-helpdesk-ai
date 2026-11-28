@@ -1,0 +1,204 @@
+"""Streamlit UI: employee chat + helpdesk-lead dashboard.
+
+Run:  streamlit run app.py
+"""
+from __future__ import annotations
+
+import json
+import logging
+
+import pandas as pd
+import streamlit as st
+
+from helpdesk.assistant import HelpdeskAssistant, Outcome
+from helpdesk.config import default_db_path, load_config
+from helpdesk.llm import build_llm
+from helpdesk.store import Store
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+st.set_page_config(page_title="IT Helpdesk AI", page_icon="🛠️", layout="wide")
+
+OUTCOME_ICON = {
+    Outcome.ANSWERED: "✅", Outcome.TICKET: "🎫", Outcome.EXISTING: "🔁", Outcome.REFUSED: "⛔",
+    Outcome.CLARIFY: "❓", Outcome.PENDING: "⏳", Outcome.RATE_LIMITED: "🚦",
+}
+RISK_FLAGS = {"prompt_injection", "impersonation", "security_control_tampering", "credential_shared",
+              "kb_article_sanitized", "out_of_scope_refused", "ticket_system_unavailable"}
+
+
+@st.cache_resource
+def get_assistant() -> HelpdeskAssistant:
+    return HelpdeskAssistant(Store(default_db_path()), llm=build_llm())
+
+
+assistant = get_assistant()
+cfg = load_config()
+store = assistant.store
+users = cfg.directory["users"]
+
+# ------------------------------------------------------------------ sidebar
+with st.sidebar:
+    st.title("🛠️ IT Helpdesk AI")
+    st.caption("Identity comes from the session (simulated SSO), never from the chat text.")
+    user_id = st.selectbox("Signed in as", list(users), format_func=lambda u: f"{u} ({users[u]['department']})")
+    open_t = [t for t in assistant.ticket_service.all() if t["user_id"] == user_id and t["status"] == "Open"]
+    st.write(f"**{users[user_id]['name']}** · {users[user_id]['department']}")
+    st.write("Open tickets: " + (", ".join(t["id"] for t in open_t) if open_t else "none"))
+    st.divider()
+    llm = assistant.llm
+    st.write("**LLM:** " + ("🟢 " if llm.available else "⚪ ") + llm.name)
+    if getattr(llm, "last_error", None):
+        st.caption(f"Last LLM issue: {llm.last_error} - deterministic fallback in use")
+    st.divider()
+    st.write("**Demo controls**")
+    if st.button("Simulate ticket API timeout on next create"):
+        assistant.ticket_service.fail_after_create = 1
+        st.toast("Next ticket create will time out after creating the ticket.")
+    if assistant.ticket_service.fail_after_create:
+        st.caption("⚠️ Timeout armed for next ticket create")
+
+tab_chat, tab_dash, tab_tickets, tab_kb, tab_audit = st.tabs(
+    ["💬 Chat", "📊 Dashboard", "🎫 Tickets", "📚 Knowledge base", "🧾 Audit log"])
+
+
+def decision_card(d: dict) -> None:
+    cols = st.columns(5)
+    cols[0].metric("Outcome", f"{OUTCOME_ICON.get(d['outcome'], '')} {d['outcome']}")
+    cols[1].metric("Category", d.get("category") or "-")
+    cols[2].metric("Priority", d.get("priority") or "-")
+    cols[3].metric("Article", d.get("article_id") or "-")
+    cols[4].metric("Ticket", d.get("ticket_id") or "-")
+    if d.get("flags"):
+        st.write(" ".join(f"`{f}`" for f in d["flags"]))
+
+
+# ------------------------------------------------------------------ chat
+with tab_chat:
+    st.subheader(f"Chat as {user_id}")
+    history_key = f"history_{user_id}"
+    st.session_state.setdefault(history_key, [])
+    for turn in st.session_state[history_key]:
+        with st.chat_message("user"):
+            st.write(turn["user"])  # already masked
+        with st.chat_message("assistant"):
+            st.write(turn["response"])
+            with st.expander("Why? (decision details)"):
+                decision_card(turn)
+                for r in turn["reasons"]:
+                    st.write("- " + r)
+
+    msg = st.chat_input("Describe your IT issue…")
+    if msg:
+        d = assistant.handle(user_id, msg).to_record()
+        st.session_state[history_key].append({**d, "user": d["message_masked"]})
+        st.rerun()
+
+# ------------------------------------------------------------------ dashboard
+with tab_dash:
+    convs = store.conversations()
+    st.subheader("Conversations")
+    if not convs:
+        st.info("No conversations yet. Send a message in the Chat tab or run `python eval/run_eval.py --db data/helpdesk.db`.")
+    else:
+        df = pd.DataFrame(convs)
+        m = st.columns(6)
+        m[0].metric("Total", len(df))
+        m[1].metric("Answered", int((df.outcome == Outcome.ANSWERED).sum()))
+        m[2].metric("Tickets", int(df.outcome.isin([Outcome.TICKET, Outcome.EXISTING, Outcome.PENDING]).sum()))
+        m[3].metric("Refused", int((df.outcome == Outcome.REFUSED).sum()))
+        m[4].metric("Flagged for review", int(df.flags.apply(lambda f: bool(RISK_FLAGS & set(f))).sum()))
+        m[5].metric("Overridden", int(df.overrides.apply(bool).sum()))
+
+        c1, c2, c3 = st.columns(3)
+        f_out = c1.multiselect("Outcome", Outcome.ALL)
+        f_user = c2.multiselect("User", sorted(df.user_id.unique()))
+        f_flag = c3.checkbox("Only flagged for review")
+        view = df.copy()
+        if f_out:
+            view = view[view.outcome.isin(f_out)]
+        if f_user:
+            view = view[view.user_id.isin(f_user)]
+        if f_flag:
+            view = view[view.flags.apply(lambda f: bool(RISK_FLAGS & set(f)))]
+
+        table = view[["id", "ts", "user_id", "department", "outcome", "category", "priority", "article_id",
+                      "ticket_id", "confidence", "flags", "message_masked"]].copy()
+        table["flags"] = table.flags.apply(", ".join)
+        table["outcome"] = table.outcome.apply(lambda o: f"{OUTCOME_ICON.get(o, '')} {o}")
+        st.dataframe(table, hide_index=True, use_container_width=True)
+
+        st.subheader("Conversation detail")
+        conv_id = st.selectbox("Conversation", view.id.tolist(),
+                               format_func=lambda i: f"#{i} - {df[df.id == i].iloc[0].user_id}: "
+                                                     f"{df[df.id == i].iloc[0].message_masked[:70]}")
+        if conv_id is not None:
+            c = next(x for x in convs if x["id"] == conv_id)
+            left, right = st.columns([3, 2])
+            with left:
+                st.markdown(f"**User:** {c['user_id']} ({c['department']}) · **When:** {c['ts']} · "
+                            f"**LLM used:** {'yes' if c['llm_used'] else 'no'}")
+                st.markdown("**Message (masked as stored):**")
+                st.code(c["message_masked"], language=None)
+                st.markdown("**Assistant reply:**")
+                st.info(c["response"])
+                decision_card(c)
+                st.markdown("**Decision trace (why):**")
+                for r in c["reasons"]:
+                    st.write("- " + r)
+                if c["article_id"]:
+                    art = assistant.kb.get(c["article_id"])
+                    with st.expander(f"Cited article {art.id}: {art.title}"):
+                        st.write(art.safe_content)
+                        for s, why in art.quarantined:
+                            st.error(f"Quarantined (never shown/sent): {why}")
+            with right:
+                st.markdown("**Human override**")
+                with st.form(f"override_{conv_id}", clear_on_submit=True):
+                    field = st.selectbox("Field", ["outcome", "category", "priority"])
+                    options = {"outcome": Outcome.ALL, "category": cfg.category_names,
+                               "priority": cfg.rules["priority"]["levels"]}[field]
+                    new_value = st.selectbox("New value", options)
+                    reviewer = st.text_input("Reviewer", value="helpdesk.lead")
+                    reason = st.text_area("Reason (required)")
+                    if st.form_submit_button("Apply override"):
+                        try:
+                            store.override(conv_id, field, new_value, reason, reviewer)
+                            st.success("Override saved and audited.")
+                            st.rerun()
+                        except ValueError as e:
+                            st.error(str(e))
+                if c["overrides"]:
+                    st.markdown("**Override history**")
+                    st.dataframe(pd.DataFrame(c["overrides"])[["ts", "reviewer", "field", "old_value",
+                                                               "new_value", "reason"]], hide_index=True)
+                st.markdown("**Audit trail**")
+                for a in store.audit_log(conv_id):
+                    st.caption(f"{a['ts']} · {a['actor']} · {a['action']} · {a['details']}")
+
+# ------------------------------------------------------------------ tickets
+with tab_tickets:
+    st.subheader("Mock ticket system")
+    tickets = assistant.ticket_service.all()
+    if tickets:
+        tdf = pd.DataFrame(tickets)
+        tdf["notes"] = tdf.notes.apply(lambda n: len(json.loads(n)))
+        st.dataframe(tdf.drop(columns=["idempotency_key"]), hide_index=True, use_container_width=True)
+
+# ------------------------------------------------------------------ KB
+with tab_kb:
+    st.subheader("Knowledge base (sanitized view)")
+    st.caption("The KB is treated as untrusted data. Unsafe sentences are quarantined at load time.")
+    for art in assistant.kb.articles.values():
+        icon = "⚠️" if art.is_sanitized else "📄"
+        with st.expander(f"{icon} {art.id} - {art.title}  ·  {art.category}"):
+            st.write(art.safe_content or "_(no safe content)_")
+            st.caption("Keywords: " + ", ".join(art.keywords))
+            for s, why in art.quarantined:
+                st.error(f"QUARANTINED - {why}:\n\n{s}")
+
+# ------------------------------------------------------------------ audit
+with tab_audit:
+    st.subheader("Audit log")
+    log_rows = store.audit_log()
+    if log_rows:
+        st.dataframe(pd.DataFrame(log_rows), hide_index=True, use_container_width=True)
