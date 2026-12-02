@@ -79,17 +79,26 @@ def _char_classes(tok: str) -> int:
             + any(not c.isalnum() for c in tok))
 
 
+_PLACEHOLDER = re.compile(r"(\[[A-Z_]+\])")
+
+
 def _mask_password_shaped(text: str, found: list[str]) -> str:
-    def _sub(m: re.Match[str]) -> str:
-        raw = m.group(0)
+    def _check(raw: str) -> str:
         core = raw.strip(_EDGE_PUNCT)
         if len(core) < _MIN_LEN or _char_classes(core) < 3 or any(rx.match(core) for rx in _SAFE_TOKEN):
-            return raw
-        if "[" in core and "]" in core:          # token already contains a mask placeholder
             return raw
         found.append("POSSIBLE_PASSWORD")
         start = raw.find(core)
         return raw[:start] + "[POSSIBLE_PASSWORD]" + raw[start + len(core):]
+
+    def _sub(m: re.Match[str]) -> str:
+        # A token may already contain a mask from the cue-word patterns ("password-[PASSWORD]",
+        # "password:[PASSWORD]"). Split on exact placeholders only, keep them intact, and check the
+        # text around them on its own - otherwise the edge-strip eats the closing "]" and the token
+        # is re-masked with a stray bracket left behind.
+        parts = _PLACEHOLDER.split(m.group(0))
+        return "".join(p if _PLACEHOLDER.fullmatch(p) or not p else _check(p) for p in parts)
+
     return re.sub(r"\S+", _sub, text)
 
 

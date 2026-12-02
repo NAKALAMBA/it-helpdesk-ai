@@ -53,7 +53,7 @@ streamlit run app.py                              # serves on http://localhost:8
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
 - The first start downloads the 63 MB embedding model to `data/models/` (one time). Offline or blocked, the app starts anyway in keyword-only mode. See [Hybrid retrieval](#hybrid-retrieval-v2).
 - **Before a demo, pre-download and check the model with one command:** `python -m helpdesk.embeddings`. It should print `OK: fastembed:BAAI/bge-small-en-v1.5 ready in …` (about 25 s on first download, ~1 s once cached).
-- Run the tests with `python -m pytest -q` (161 tests: 43 safety/regression, 33 API, 24 retrieval, 19 third-party account guard, 42 secret masking). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
+- Run the tests with `python -m pytest -q` (166 tests: 43 safety/regression, 33 API, 24 retrieval, 19 third-party account guard, 47 secret masking). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
 - `python eval/run_eval.py` runs every scenario in both retrieval modes and prints a comparison table.
 - Start the REST API with `uvicorn api.main:app --port 8000` (interactive docs at http://localhost:8000/docs). See [REST API](#rest-api).
 
@@ -525,7 +525,6 @@ docs/            screenshots
     - secrets inside a URL ("…?pw=Secret#2025");
     - secrets split across spaces.
   - **Over-masked by design:** some harmless tokens, e.g. time ranges like "10:30am-11:30am", or the word after a password phrase ("my password reset link is broken" → "is [PASSWORD]").
-  - **Known cosmetic bug, not fixed (out of scope for the last fix):** when a cue mask sits inside a longer token ("password-protected", "password:hunter22!" with no space), the password-shape pass masks it again and leaves a stray bracket ("[POSSIBLE_PASSWORD]]"). Nothing leaks; the stored text is just garbled.
 - **Thin margins.** The closest must-not-match query found scores 0.755 against a 0.78 cutoff (#17, Outlook calendar). The weakest accepted paraphrase, #24, clears the cutoff by only 0.006. Held-out H06 (0.758) shows real paraphrases landing in that gap.
 - **Category gate.** Vector scores only count when the rules' category is unknown or matches the article. So when the rules pick the *wrong* category, the vector score cannot rescue the case: that article falls back to its keyword score.
 - **Model not in git.** The embedding model lives in `data/models/`, which is git-ignored. A fresh clone must download it (`python -m helpdesk.embeddings`, 63 MB, needs network once), otherwise it runs in keyword fallback.

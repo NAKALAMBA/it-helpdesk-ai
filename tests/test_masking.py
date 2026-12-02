@@ -137,3 +137,43 @@ def test_cue_rule_masks_the_secret_not_a_filler(phrase, secret):
 def test_cue_rule_negatives_stay_unmasked(text):
     r = redact(text)
     assert r.text == text and r.found == []
+
+
+# ------------------------------------------------------------------ stray-bracket regression (v2 final)
+import re  # noqa: E402
+
+_WELL_FORMED = re.compile(r"\[[A-Z_]+\]")
+
+
+def _brackets_clean(text: str) -> bool:
+    """Every '[' / ']' belongs to exactly one well-formed [LABEL] placeholder."""
+    return "[" not in _WELL_FORMED.sub("", text) and "]" not in _WELL_FORMED.sub("", text)
+
+
+@pytest.mark.parametrize("message,secret", [
+    ("my password-protected file won't open, please raise a ticket", "protected"),
+    ("locked out, password:hunter22! please raise a ticket", "hunter22"),
+])
+def test_cue_mask_inside_token_leaves_clean_text_and_no_secret(assistant, caplog, message, secret):
+    caplog.set_level(logging.DEBUG)
+    d = assistant.handle("neha.r", message)
+    assert d.ticket_id, d.reasons
+    ticket = assistant.store.query("SELECT summary, notes FROM tickets WHERE id=?", (d.ticket_id,))[0]
+    assert "]]" not in ticket["summary"] and _brackets_clean(ticket["summary"]), ticket["summary"]
+    assert _brackets_clean(d.message_masked) and "[PASSWORD]" in d.message_masked
+    for where, text in (("ticket", ticket["summary"] + ticket["notes"]), ("history/audit", everything_stored(assistant)),
+                        ("logs", caplog.text), ("reply", d.response)):
+        assert secret not in text, f"{secret!r} leaked in {where}"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("password-protected", "password-[PASSWORD]"),
+    ("password:hunter22!", "password:[PASSWORD]"),
+])
+def test_cue_mask_inside_token_exact_output(text, expected):
+    assert redact(text).text == expected
+
+
+def test_brackets_inside_a_password_still_masked_as_one_token():
+    # Splitting happens only on exact [LABEL] placeholders, never on arbitrary brackets.
+    assert redact("try Pa[ss]word1! now").text == "try [POSSIBLE_PASSWORD] now"
