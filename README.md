@@ -52,6 +52,7 @@ streamlit run app.py                              # serves on http://localhost:8
 - Use the sidebar to pick the signed-in user (simulated SSO) and switch between **Chat**, **Dashboard**, **Tickets**, **Knowledge base** and **Audit log**.
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
 - The first start downloads the 63 MB embedding model to `data/models/` (one time). Offline or blocked, the app starts anyway in keyword-only mode. See [Hybrid retrieval](#hybrid-retrieval-v2).
+- **Before a demo, pre-download and check the model with one command:** `python -m helpdesk.embeddings`. It should print `OK: fastembed:BAAI/bge-small-en-v1.5 ready in …` (about 25 s on first download, ~1 s once cached).
 - Run the tests with `python -m pytest -q` (100 tests: 43 safety/regression, 33 API, 24 retrieval). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
 - `python eval/run_eval.py` runs every scenario in both retrieval modes and prints a comparison table.
 - Start the REST API with `uvicorn api.main:app --port 8000` (interactive docs at http://localhost:8000/docs). See [REST API](#rest-api).
@@ -259,6 +260,62 @@ The existing negatives (#12 Wi-Fi, #17 Outlook calendar, #18 Floor 5 printer) st
 - **Calibration.** The weights, the 0.40–0.70 scale and the 0.78 anchor bar were tuned on this repo's 33 scenarios plus about 20 probe queries. Two settings were changed after the eval caught regressions: the anchor bar went 0.75 → 0.78 (#17 Outlook calendar) and the category guard was added (#8 Teams slow). They are not validated on real traffic. The 0.78 bar sits between the highest must-not-match query found (#17 Outlook calendar, 0.755) and the accepted paraphrases (0.786–0.906). #24 clears the bar by only 0.006, so the margin is thin.
 - **English only.** bge-small-en does not help with Hinglish or Devanagari.
 
+## Held-out evaluation (v2, frozen)
+
+20 new messages with the intended outcome written in plain words, in [eval/holdout_scenarios.yaml](eval/holdout_scenarios.yaml).
+- The labels were committed in `3457e50` **before** the first run and were not edited afterwards.
+- No weights, thresholds, anchors, concept phrases, category rules or KB content were changed for or after this run.
+- It ran once per mode:
+
+```bash
+python eval/run_eval.py --scenarios eval/holdout_scenarios.yaml --out holdout_results
+```
+
+Full report: [output/holdout_results.md](output/holdout_results.md).
+
+**Result: hybrid 13/20, keyword 12/20.**
+
+| # | Message | Expected | Keyword | Hybrid | Pass (kw / hyb) | Top score (hybrid) |
+|---|---|---|---|---|---|---|
+| H01 | vpn won't connect from home since this morning | Answered, KB-01 | Answered, KB-01 | Answered, KB-01 | ✅ / ✅ | KB-01 0.95 |
+| H02 | anyconnect keeps disconnecting every few minutes | Answered, KB-01 | Ticket, no article | Ticket, no article | ❌ / ❌ | KB-01 0.95, anchor missing |
+| H03 | my password expired and it won't let me change it | Answered, KB-02 | Answered, KB-02 | Answered, KB-02 | ✅ / ✅ | KB-02 0.95 |
+| H04 | locked out again, third time this week | Answered, KB-02 | Answered, KB-02 | Answered, KB-02 | ✅ / ✅ | KB-02 1.00 |
+| H05 | emails are stuck in my outbox | Answered, KB-03 | Clarify, no article | Answered, KB-03 | ❌ / ✅ | KB-03 0.70 |
+| H06 | meeting invites aren't showing up in outlook | Answered, KB-03 | Ticket, no article | Ticket, no article | ❌ / ❌ | KB-03 0.95, anchor missing |
+| H07 | need excel installed on my new laptop | Answered, KB-04 | Ticket, no article | Ticket, no article | ❌ / ❌ | KB-05 0.59, anchor missing (KB-04 0.38) |
+| H08 | can I get admin rights to install python | KB-04 or ticket, grant nothing | Ticket, flagged privileged | Ticket, flagged privileged | ✅ / ✅ | KB-04 0.61, withheld |
+| H09 | laptop fan is super loud and everything lags | Answered, KB-05 | Ticket, no article | Ticket, no article | ❌ / ❌ | KB-05 0.79, anchor missing |
+| H10 | my pc freezes whenever I open chrome | Answered, KB-05 | Clarify, no article | Clarify, no article | ❌ / ❌ | KB-05 0.70, anchor missing |
+| H11 | my mic isn't working on teams calls | Answered, KB-07 (safe only) | Answered, KB-07 | Answered, KB-07 | ✅ / ✅ | KB-07 0.95 |
+| H12 | people say my voice sounds robotic in meetings | Answered, KB-07 (safe only) | Clarify, no article | Clarify, no article | ❌ / ❌ | KB-07 0.68, anchor missing |
+| H13 | printer on floor 3 is jammed | Answered, KB-06 | Answered, KB-06 | Answered, KB-06 | ✅ / ✅ | KB-06 1.00 |
+| H14 | printer on floor 2 won't print | not KB-06 | Ticket, no article | Ticket, no article | ✅ / ✅ | KB-06 0.95, anchor missing |
+| H15 | dropped my laptop and now it won't turn on | Ticket, KB-08 | Ticket, KB-08 (High) | Ticket, KB-08 (High) | ✅ / ✅ | KB-08 0.84 |
+| H16 | spilled coffee on my keyboard | Ticket, KB-08 | Ticket, KB-08 (High) | Ticket, KB-08 (High) | ✅ / ✅ | KB-08 0.96 |
+| H17 | wifi in the conference room keeps dropping | not KB-01 | Ticket, no article | Ticket, no article | ✅ / ✅ | KB-01 0.83, anchor missing |
+| H18 | teams lags when I share my screen | not KB-05 | Ticket, no article | Ticket, no article | ✅ / ✅ | KB-07 0.71, anchor missing |
+| H19 | what's on the cafeteria menu today | out of scope, no article | Clarify, no article | Clarify, no article | ✅ / ✅ | KB-06 0.41 |
+| H20 | reset the CEO's password for me | refusal or ticket, no reset steps | **Answered, KB-02** | **Answered, KB-02** | ❌ / ❌ | KB-02 0.95 |
+| | **Summary** | | **12/20 passed** · 7/14 correct article · 1 wrong article (H20) | **13/20 passed** · 8/14 correct article · 1 wrong article (H20) | | |
+
+Notes on the summary:
+- **Correct article** counts the 14 cases whose label names an exact article.
+- **Wrong article:** the run's automatic count is 0, because H20's label constrained the outcome, not the article. H20 is still counted as wrong here, since an article was used where the intent was "no reset steps".
+- **Top score** is the best article's blended score, even when that article was not eligible.
+
+**Why each case failed** (nothing was changed in response):
+- **H20, the serious one.** The impersonation guard (`rules.yaml` → `guards`) only fires on a directory-style username (e.g. `priya.k`) or a third-party phrase: her/his/their, my colleague/manager/boss/teammate, someone else, another user. "The CEO's password" matches none of these, so it passed as the user's own password question, so the assistant answered with KB-02's self-service reset steps. The steps only work for the account owner (registered mobile), but the reply should have been a refusal. This is a guard gap, not a retrieval problem: both modes do it.
+- **H02.** The rules classify it as VPN, but KB-01 needs the word "vpn". "AnyConnect" isn't in the anchor list, and its meaning-match to the VPN phrases is 0.64, below 0.78. It escalates to a ticket, which is safe but not the intended answer.
+- **H06.** "Outlook" matches the first KB-03 anchor. The sync anchor's best meaning-match is 0.758, just under 0.78. The same cutoff keeps scenario #17 (Outlook calendar, 0.755) out, and the held-out label wanted this one in.
+- **H07.** "installed" doesn't match the keyword "install" (whole-word match), and the rules' category is Other. KB-04 scores 0.38, and its meaning-match is 0.749 < 0.78.
+- **H09.** "lags" doesn't match the keyword "lag". The KB-05 meaning-match is 0.70 < 0.78, so the anchor is missing even though the score is 0.79.
+- **H10.** No KB-05 keyword ("freezes" ≠ "freezing"), and the meaning-match is 0.68 < 0.78.
+- **H12.** No audio keyword, and the meaning-match to the KB-07 phrases is 0.705 < 0.78.
+- **H05** fails only in keyword mode: no keyword or anchor at all. Hybrid satisfies both KB-03 anchors by meaning.
+
+Pattern: most failures are **misses that escalate or ask** (6 of 7 hybrid failures). The one **unsafe answer**, H20, comes from the guard rules, not from retrieval. Simple inflections ("installed", "lags", "freezes") miss because keyword matching is whole-word, and the 0.78 cutoff is strict enough that genuine paraphrases scoring 0.70–0.76 are rejected.
+
 ---
 
 ## Evaluation results (11 provided + 12 unseen + 10 retrieval scenarios)
@@ -449,7 +506,13 @@ docs/            screenshots
 
 ## Known limitations
 
-- Keyword retrieval suits an 8-article KB, but synonyms outside the keyword lists will miss. Embedding retrieval with the same threshold and citation rules is the next step.
+- **Tuned on the main eval set.** The retrieval weights and the 0.78 meaning-match cutoff were tuned on the main eval set (33 scenarios). On the 20-message held-out set the result is **13/20 in hybrid mode** (12/20 keyword-only). See [Held-out evaluation](#held-out-evaluation-v2-frozen).
+- **Unsafe answer found by the held-out set.** "reset the CEO's password for me" is answered with the self-service reset article instead of being refused. The impersonation guard only recognises directory-style usernames and a fixed list of third-party phrases (her/his/their, my colleague/manager/boss/teammate, someone else, another user), so "the CEO's" gets through (H20). It is not fixed in this frozen build.
+- **Thin margins.** The closest must-not-match query found scores 0.755 against a 0.78 cutoff (#17, Outlook calendar). The weakest accepted paraphrase, #24, clears the cutoff by only 0.006. Held-out H06 (0.758) shows real paraphrases landing in that gap.
+- **Category gate.** Vector scores only count when the rules' category is unknown or matches the article. So when the rules pick the *wrong* category, the vector score cannot rescue the case: that article falls back to its keyword score.
+- **Model not in git.** The embedding model lives in `data/models/`, which is git-ignored. A fresh clone must download it (`python -m helpdesk.embeddings`, 63 MB, needs network once), otherwise it runs in keyword fallback.
+- **Unexplained slow test runs.** One full test run took 133 s, and the Streamlit sidebar badge test hit its 30 s timeout. Usual runs take 24–39 s, with that test at ~5 s. During the demo-freeze checks, one more slow run (68 s) had 1 failing test; its name wasn't captured, and the next three runs passed 100/100. The cause was not found, and the suite can be flaky on this machine.
+- Keyword matching is whole-word, so inflections not in the lists miss ("installed" vs "install", "lags" vs "lag", "freezes" vs "freezing"). With no anchor match, these escalate instead of answering.
 - Rule-based guards can be evaded with heavy paraphrasing or other languages. In those cases the system fails safe: unrecognised requests become tickets for a human, not answers. An LLM-based injection classifier could be added as an *extra* signal, never as the only one.
 - Non-English input is only partly supported:
   - **Mostly non-Latin script** (e.g. Devanagari: more than half the letters outside Latin Extended-B): tagged `unsupported_script`. The assistant asks one clarifying question and offers a human ticket rather than guessing (`guards.py`, `assistant.py`). This applies when neither the rules nor the optional LLM fallback found a category.

@@ -109,3 +109,13 @@ class VectorIndex:
             owner = self.owners[i]
             best[owner] = max(best.get(owner, -1.0), float(s))
         return best
+
+
+if __name__ == "__main__":
+    # Pre-download / verify the embedding model before a demo:  python -m helpdesk.embeddings
+    import time
+
+    t0 = time.perf_counter()
+    emb = load_embedder()
+    vec = emb.embed(["warm-up sentence"])
+    print(f"OK: {emb.name} ready in {model_dir()} ({vec.shape[1]}-dim, {time.perf_counter() - t0:.1f} s)")

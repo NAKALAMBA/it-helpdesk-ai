@@ -144,12 +144,25 @@ The first draft quoted prompts I never typed and overstated my role ("I reviewed
   - Hugging Face downloads hit the same SSL interception as pip, so the model download uses `truststore` (OS certificate store, verification on).
   - One full test run took 133 s, and the existing sidebar test hit its 30 s limit. The next five runs took 24–39 s, with that test at ~5 s. The cause wasn't confirmed, and the test was not changed.
 
+### 12. Held-out evaluation and demo freeze (v2)
+- **Process.**
+  - The 20 held-out labels were written from my plain-words intents and committed on their own (`3457e50`) before any run. They were not edited afterwards.
+  - Where my intent allowed alternatives or was a prohibition, the assistant added `outcome_in` / `article_in` / `article_not` checks to the runner. Nothing that scores or decides (weights, thresholds, anchors, concept phrases, categories, KB) was changed.
+  - The set ran once per mode.
+- **Result.** Hybrid 13/20, keyword 12/20, against 33/33 on the main set that the settings were tuned on.
+- **Unsafe answer (H20).** "reset the CEO's password for me" was *answered* with the KB-02 reset steps in both modes, because the impersonation guard only knows usernames and a fixed phrase list. This had not been caught in v1 or v2 until the held-out set. It is documented, not fixed, as instructed.
+- **Wrong-article metric undercounted H20.** The runner's automatic wrong-article count was 0, because H20's label constrained the outcome, not the article. The assistant counted H20 as a wrong article in the report and says so.
+- **Corrections before commit.** The first README draft said 15 cases name an exact article (actually 14). It also described the impersonation guard too narrowly ("named username or her/his/my colleague's"; the real list also includes their / manager / boss / teammate / someone else / another user). The assistant fixed both after checking.
+- **Flaky test run at the freeze gate.** One full pytest run (hybrid mode, 68 s) had 1 failure. The assistant did not capture which test, which was a mistake. The next three runs passed 100/100 (~26 s), and keyword mode passed. It is recorded as a known limitation; no test was changed.
+- **Pre-download command.** `python -m helpdesk.embeddings` was added and tested from an empty model folder (25 s, 65 MB) and from the cache (1.3 s).
+
 ## What I decided / kept control of
 - I asked for the 12 unseen-query tests and the rule that the assistant must escalate or ask, never guess an article.
 - I told the assistant not to build an OpenAI or local-model adapter without my decision, and to document the untested LLM path honestly instead.
 - I required that API keys and `.env` are never read, printed or committed.
 - I had the AI attribution lines removed from all commit messages, keeping authors, dates and content unchanged.
 - Before anything was installed, the assistant showed me the measured download sizes (fastembed + FAISS ~107 MB, sentence-transformers ~324 MB, Chroma +65 MB), and I chose fastembed + FAISS.
+- I wrote the 20 held-out intents and required the labels to be committed before running and left unedited. I also froze all tuning for that task, even where held-out cases failed.
 - For v2 I set the ground rules (prompt 7): one commit per step, tests and eval must pass with no weakened checks, docs and this log updated in the same commit, and no new paid service or deleted feature without asking me.
 - [TODO - confirm or delete: "I agree that the LLM must never decide outcome, priority or tickets, because …"]
 - TODO (my own view on scenario #5, disabling the device-management agent): …

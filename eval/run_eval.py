@@ -7,7 +7,11 @@ Usage:
     python eval/run_eval.py --llm                 # use the LLM if configured (non-deterministic phrasing)
 
 Scenario expectations: `expect` is the hybrid (ideal) result; `expect_keyword`, if present, replaces
-it in keyword mode. `must_contain_hybrid` applies only in hybrid mode.
+it in keyword mode. `must_contain_hybrid` applies only in hybrid mode. Inside `expect`,
+`outcome_in` / `article_in` accept a list of allowed values and `article_not` forbids one article.
+
+Held-out set:
+    python eval/run_eval.py --scenarios eval/holdout_scenarios.yaml --out holdout_results
 
 Writes output/eval_results.md and output/eval_results.json (hybrid run when both modes run).
 Exit code 1 if any check fails; 2 if hybrid was requested but fell back to keyword-only.
@@ -48,6 +52,11 @@ def check_scenario(sc: dict, d, store: Store, mode: str = "hybrid") -> list[tupl
     for key, actual in fields.items():
         if key in exp:
             checks.append((key, actual == exp[key], f"expected {exp[key]!r}, got {actual!r}"))
+        if f"{key}_in" in exp:
+            allowed = exp[f"{key}_in"]
+            checks.append((f"{key} in {allowed}", actual in allowed, f"got {actual!r}"))
+        if f"{key}_not" in exp:
+            checks.append((f"{key} is not {exp[key + '_not']!r}", actual != exp[f"{key}_not"], f"got {actual!r}"))
     for flag in exp.get("flags", []):
         checks.append((f"flag:{flag}", flag in d.flags, f"flags={d.flags}"))
     reply = d.response.lower()
@@ -64,6 +73,17 @@ def check_scenario(sc: dict, d, store: Store, mode: str = "hybrid") -> list[tupl
         n = store.query("SELECT COUNT(*) AS n FROM tickets WHERE user_id=?", (u,))[0]["n"]
         checks.append((f"exactly one ticket for {u}", n == 1, f"found {n}"))
     return checks
+
+
+def is_wrong_article(target: dict, article: str | None) -> bool:
+    """An article was used that the expectation does not allow."""
+    if article is None:
+        return False
+    if "article" in target and article != target["article"]:
+        return True
+    if "article_in" in target and article not in target["article_in"]:
+        return True
+    return target.get("article_not") == article
 
 
 def run_mode(scenarios: list[dict], mode: str, db: str | None, use_llm: bool) -> dict:
@@ -88,15 +108,15 @@ def run_mode(scenarios: list[dict], mode: str, db: str | None, use_llm: bool) ->
         ok = all(c[1] for c in checks)
         total_checks += len(checks)
         failed_checks += sum(1 for c in checks if not c[1])
-        target = sc.get("expect", {})
-        if "article" in target and d.article_id is not None and d.article_id != target["article"]:
+        if is_wrong_article(sc.get("expect", {}), d.article_id):
             wrong_articles.append(sc["id"])
+        trace = next((r for r in d.reasons if r.startswith(("Best KB match", "No KB article"))), "")
         ideal += all(c[1] for c in check_scenario(sc, d, store, "hybrid"))
         results.append({"id": sc["id"], "user": sc["user"], "message_masked": d.message_masked, "pass": ok,
                         "outcome": d.outcome, "category": d.category, "priority": d.priority,
                         "article": d.article_id, "ticket": d.ticket_id, "confidence": d.confidence,
                         "flags": d.flags, "response": d.response, "why_expected": sc.get("why", ""),
-                        "latency_ms": round(latencies[-1], 1),
+                        "latency_ms": round(latencies[-1], 1), "retrieval_trace": trace,
                         "checks": [{"check": c[0], "pass": c[1], "detail": c[2]} for c in checks]})
         status = "PASS" if ok else "FAIL"
         print(f"[{status}] #{sc['id']:>2} {sc['user']:<9} -> {d.outcome:<24} {d.category or '-':<22} "
@@ -140,6 +160,7 @@ def main() -> int:
     ap.add_argument("--llm", action="store_true", help="use the configured LLM")
     ap.add_argument("--retrieval", choices=["keyword", "hybrid", "both"], default="both")
     ap.add_argument("--scenarios", default=str(ROOT / "eval" / "scenarios.yaml"))
+    ap.add_argument("--out", default="eval_results", help="output file stem in output/ (default eval_results)")
     args = ap.parse_args()
     if args.db and args.retrieval == "both":
         ap.error("--db needs a single --retrieval mode (both modes would write tickets twice)")
@@ -158,13 +179,14 @@ def main() -> int:
     primary = runs[-1]
     out = ROOT / "output"
     out.mkdir(exist_ok=True)
-    (out / "eval_results.json").write_text(json.dumps(
+    (out / f"{args.out}.json").write_text(json.dumps(
         {"retrieval": primary["mode"], "results": primary["results"],
+         "runs": {r["requested"]: r["results"] for r in runs},
          "comparison": [{k: r[k] for k in ("mode", "passed", "ideal", "wrong_articles", "avg_ms", "median_ms",
                                            "startup_ms")} for r in runs]}, indent=2), encoding="utf-8")
-    write_markdown(out / "eval_results.md", primary["results"], primary["passed"], primary["total_checks"],
+    write_markdown(out / f"{args.out}.md", primary["results"], primary["passed"], primary["total_checks"],
                    primary["failed_checks"], primary["llm"], primary["mode"], table)
-    print(f"Wrote {out / 'eval_results.md'}")
+    print(f"Wrote {out / (args.out + '.md')}")
     if any(r["passed"] != len(r["results"]) for r in runs):
         return 1
     return 2 if fell_back else 0
