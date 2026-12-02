@@ -53,7 +53,7 @@ streamlit run app.py                              # serves on http://localhost:8
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
 - The first start downloads the 63 MB embedding model to `data/models/` (one time). Offline or blocked, the app starts anyway in keyword-only mode. See [Hybrid retrieval](#hybrid-retrieval-v2).
 - **Before a demo, pre-download and check the model with one command:** `python -m helpdesk.embeddings`. It should print `OK: fastembed:BAAI/bge-small-en-v1.5 ready in …` (about 25 s on first download, ~1 s once cached).
-- Run the tests with `python -m pytest -q` (145 tests: 43 safety/regression, 33 API, 24 retrieval, 19 third-party account guard, 26 password-shaped masking). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
+- Run the tests with `python -m pytest -q` (161 tests: 43 safety/regression, 33 API, 24 retrieval, 19 third-party account guard, 42 secret masking). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
 - `python eval/run_eval.py` runs every scenario in both retrieval modes and prints a comparison table.
 - Start the REST API with `uvicorn api.main:app --port 8000` (interactive docs at http://localhost:8000/docs). See [REST API](#rest-api).
 
@@ -514,17 +514,18 @@ docs/            screenshots
 - **Tuned on the main eval set.** The retrieval weights and the 0.78 meaning-match cutoff were tuned on the main eval set (33 scenarios). On the 20-message held-out set the result is **13/20 in hybrid mode** (12/20 keyword-only). See [Held-out evaluation](#held-out-evaluation-v2-frozen).
 - **Third-party account detection is rule-based.** The H20 gap ("reset the CEO's password" answered with reset steps) is fixed by a structural rule; see decision-flow step 4. Phrasings with none of its signals still pass as the user's own request: a bare first name without a possessive ("reset priya password", "Priya can't log in"), or a role with no determiner ("CEO password reset please"). If they pass, they get KB-02's self-service steps, which only work with the account owner's registered mobile.
 - **Secret masking is heuristic.** Two layers run before anything is stored or logged (tickets and ticket notes, conversation history, audit log, application logs):
-  - **Cue-word patterns:** "password is/was/:", OTP codes, API keys and tokens, card numbers, employee IDs.
+  - **Cue-word patterns:** a cue (password / pass / pwd / passcode), up to 4 words, then is / was / : / = / -, and the next token is masked. Filler words after the connector are skipped, so "my password is now sunshine", "my password now is just sunshine" and "the password for the shared mailbox is mailbox2024" mask the secret, not "now". Also OTP codes, API keys and tokens, card numbers, employee IDs.
   - **Password-shaped tokens, no cue needed:** any token of 8+ characters with at least 3 of upper / lower / digit / symbol becomes `[POSSIBLE_PASSWORD]` ("his current one is Winter#2025", "Summer2024!", "Pa55word#1", "Summer2024").
   - **Left unmasked on purpose:** ticket IDs (INC-1043), KB IDs, directory usernames (priya.k), all-caps asset tags (FL3-PRN-01, MAC-00123), URLs, and a short list of product+version names (Windows11, Office365, iPhone15…).
   - **Still missed:**
     - weak passwords that look like ordinary words or have fewer than 3 character classes ("sunshine", "letmein", "password1", "dragon2024");
     - anything shorter than 8 characters;
-    - a cue with an extra word in between ("my password now is just sunshine");
+    - a cue with 5 or more words before the connector, or with no connector at all ("I changed it to sunshine", "my new one is sunshine");
     - all-caps hyphenated secrets that look like asset tags ("WINTER-2025");
     - secrets inside a URL ("…?pw=Secret#2025");
     - secrets split across spaces.
-  - **Over-masked by design:** some harmless tokens, e.g. time ranges like "10:30am-11:30am".
+  - **Over-masked by design:** some harmless tokens, e.g. time ranges like "10:30am-11:30am", or the word after a password phrase ("my password reset link is broken" → "is [PASSWORD]").
+  - **Known cosmetic bug, not fixed (out of scope for the last fix):** when a cue mask sits inside a longer token ("password-protected", "password:hunter22!" with no space), the password-shape pass masks it again and leaves a stray bracket ("[POSSIBLE_PASSWORD]]"). Nothing leaks; the stored text is just garbled.
 - **Thin margins.** The closest must-not-match query found scores 0.755 against a 0.78 cutoff (#17, Outlook calendar). The weakest accepted paraphrase, #24, clears the cutoff by only 0.006. Held-out H06 (0.758) shows real paraphrases landing in that gap.
 - **Category gate.** Vector scores only count when the rules' category is unknown or matches the article. So when the rules pick the *wrong* category, the vector score cannot rescue the case: that article falls back to its keyword score.
 - **Model not in git.** The embedding model lives in `data/models/`, which is git-ignored. A fresh clone must download it (`python -m helpdesk.embeddings`, 63 MB, needs network once), otherwise it runs in keyword fallback.

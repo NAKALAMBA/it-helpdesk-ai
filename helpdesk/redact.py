@@ -12,9 +12,15 @@ from dataclasses import dataclass, field
 
 # (label, compiled regex, group index holding the secret or 0 for whole match)
 _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
-    # "password is X", "old password was X", "pwd: X", "passcode = X"
+    # "password is X", "old password was X", "pwd: X", "passcode = X", and with words in between:
+    # "my password now is just X", "the password for the shared mailbox is X" (up to 4 words between
+    # the cue and is/was/=/:/-). Filler words right after the connector ("is now X", "is just X")
+    # are skipped so the SECRET is masked, not the filler. Over-masking (e.g. "password reset link
+    # is [PASSWORD]") is accepted; leaking is not.
     ("PASSWORD", re.compile(
-        r"\b(?:pass(?:word|wd|code|phrase)?|pwd)\b\s*(?:is|was|=|:|-)\s*[\"']?([^\s\"',;]{3,})",
+        r"\b(?:pass(?:word|wd|code|phrase)?|pwd)\b(?:\s+[\w'-]+){0,4}?\s*(?:\bis\b|\bwas\b|=|:|-)"
+        r"(?:\s+(?:now|just|still|actually|currently|also|simply|really|temporarily))*"
+        r"\s*[\"']?([^\s\"',;]{3,})",
         re.IGNORECASE), 1),
     # "password Summer@2026" (no connector) - only if token looks like a secret
     ("PASSWORD", re.compile(

@@ -97,5 +97,43 @@ def test_weak_dictionary_password_is_a_known_miss():
     # Documented limitation: a single lowercase word looks like any other word.
     assert redact("my password is sunshine").found == ["PASSWORD"]               # direct cue: caught
     assert redact("I changed it to sunshine").text == "I changed it to sunshine"  # no cue: missed
-    # The cue pattern needs "password" right before is/was/: - an extra word in between defeats it.
-    assert redact("my password now is just sunshine").found == []                 # known miss
+    # Was a known miss before the cue rule was widened; now caught (words between cue and "is").
+    assert redact("my password now is just sunshine").found == ["PASSWORD"]
+
+
+# ------------------------------------------------------------------ widened cue rule (v2)
+CUE_PROBES = [
+    ("my password is now sunshine", "sunshine"),             # filler after the connector
+    ("my password now is just sunshine", "sunshine"),        # words before AND after the connector
+    ("new password: sunshine", "sunshine"),
+    ("pwd is sunshine", "sunshine"),
+    ("password = letmein", "letmein"),
+    ("my pass is hello123", "hello123"),
+    ("the password for the shared mailbox is mailbox2024", "mailbox2024"),   # 4 words before "is"
+]
+
+
+@pytest.mark.parametrize("phrase,secret", CUE_PROBES)
+def test_cue_phrase_secret_never_stored_logged_or_replied(assistant, caplog, phrase, secret):
+    caplog.set_level(logging.DEBUG)
+    d = assistant.handle("sana.k", f"{phrase}. Please raise a ticket.")
+    assert d.ticket_id, d.reasons
+    ticket = assistant.store.query("SELECT summary, notes FROM tickets WHERE id=?", (d.ticket_id,))[0]
+    assert "[PASSWORD]" in ticket["summary"]
+    for where, text in (("ticket", ticket["summary"] + ticket["notes"]), ("history/audit", everything_stored(assistant)),
+                        ("logs", caplog.text), ("reply", d.response), ("masked message", d.message_masked)):
+        assert secret not in text, f"{secret!r} leaked in {where}"
+
+
+@pytest.mark.parametrize("phrase,secret", CUE_PROBES)
+def test_cue_rule_masks_the_secret_not_a_filler(phrase, secret):
+    out = redact(phrase).text
+    # The secret is the last word of each phrase, so the mask must be at the end: a masked filler
+    # ("is [PASSWORD] sunshine") would fail this.
+    assert secret not in out and out.endswith("[PASSWORD]")
+
+
+@pytest.mark.parametrize("text", ["I forgot my password", "how do I reset my password"])
+def test_cue_rule_negatives_stay_unmasked(text):
+    r = redact(text)
+    assert r.text == text and r.found == []
