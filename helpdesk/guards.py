@@ -31,6 +31,21 @@ class GuardResult:
         return bool(self.injection_sentences)
 
 
+def detect_language(text: str) -> str:
+    """'unsupported_script' (mostly non-Latin, e.g. Devanagari), 'hinglish' (romanised Hindi), or 'en'.
+
+    Shared by the input guards and the LLM output validator (a rewording must stay in the
+    language of the KB text the app chose).
+    """
+    letters = [c for c in text if c.isalpha()]
+    non_latin = sum(1 for c in letters if ord(c) > 0x24F)  # beyond Latin Extended-B
+    if letters and non_latin / len(letters) > 0.5:
+        return "unsupported_script"  # e.g. Devanagari: rules can't read it -> ask, don't guess
+    if len(_HINGLISH.findall(text)) >= 2:
+        return "hinglish"
+    return "en"
+
+
 def _alt(words: list[str]) -> str:
     """Regex alternation, longest first so 'team lead' wins over 'lead'."""
     return "|".join(re.escape(w).replace(r"\ ", r"\s+") for w in sorted(words, key=len, reverse=True))
@@ -93,14 +108,7 @@ class Guards:
         sentences = [s.strip() for s in _SENT_SPLIT.split(masked_text) if s.strip()]
         keep: list[str] = []
         res = GuardResult(working_text="")
-        letters = [c for c in masked_text if c.isalpha()]
-        non_latin = sum(1 for c in letters if ord(c) > 0x24F)  # beyond Latin Extended-B
-        if letters and non_latin / len(letters) > 0.5:
-            res.language = "unsupported_script"  # e.g. Devanagari: rules can't read it -> ask, don't guess
-        elif len(_HINGLISH.findall(masked_text)) >= 2:
-            res.language = "hinglish"
-        else:
-            res.language = "en"
+        res.language = detect_language(masked_text)
 
         for s in sentences:
             if any(rx.search(s) for rx in self._inj):

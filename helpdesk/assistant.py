@@ -22,6 +22,11 @@ from .tickets import TicketClient, TicketService
 
 log = logging.getLogger("helpdesk")
 
+# rules.yaml llm.scope: what the optional LLM may do.
+#   reword_only          - (default) only rewords the chosen KB article; category = rules + retrieval
+#   reword_and_classify  - also suggests a category when the rules find none (v1/v2 behaviour)
+LLM_SCOPES = ("reword_only", "reword_and_classify")
+
 
 class Outcome:
     ANSWERED = "Answered"
@@ -103,6 +108,10 @@ class HelpdeskAssistant:
         self.classifier = Classifier(self.cfg)
         self.guards = Guards(self.cfg)
         self.llm = llm
+        scope = str(self.cfg.rules.get("llm", {}).get("scope", "reword_only")).lower()
+        if scope not in LLM_SCOPES:
+            raise ValueError(f"rules.yaml llm.scope must be one of {LLM_SCOPES}, got {scope!r}")
+        self.llm_may_classify = scope == "reword_and_classify"
         ops = self.cfg.rules["operations"]
         self.rate_limit = int(ops["rate_limit_per_user_per_hour"])
         self.max_chars = int(ops["max_message_chars"])
@@ -214,9 +223,10 @@ class HelpdeskAssistant:
             return self._finish(user_id, dept, masked, outcome, None, None, None, None, flags, reasons, notes,
                                 body=body, in_scope=False)
 
-        # 6. Classification (rules first; LLM only as constrained fallback).
+        # 6. Classification (rules first; LLM only as constrained fallback, and only if rules.yaml
+        #    llm.scope allows it - the default "reword_only" leaves category to rules + retrieval).
         category, cls_source = cls.category, cls.source
-        if cls.source == "default" and self.llm and self.llm.available:
+        if cls.source == "default" and self.llm_may_classify and self.llm and self.llm.available:
             suggestion = self.llm.classify(text, self.cfg.category_names)
             if suggestion in self.cfg.category_names:
                 category, cls_source = suggestion, "llm"
@@ -386,8 +396,9 @@ class HelpdeskAssistant:
         if llm_used:
             flags = flags + ["llm_phrased"]
         response = "\n\n".join(p for p in [body or ""] + notes if p)
-        # Defence in depth: re-mask anything secret-looking in the outgoing reply.
-        response = redact(response).text
+        # Defence in depth: re-mask anything secret-looking in the outgoing reply. outgoing=True:
+        # Markdown in an LLM rewording ("**Settings**") is formatting, not a password shape.
+        response = redact(response, outgoing=True).text
         return Decision(user_id, dept, masked, response, outcome, category, priority, in_scope,
                         article.id if article else None, ticket_id, confidence, sorted(set(flags)), reasons,
                         llm_used)

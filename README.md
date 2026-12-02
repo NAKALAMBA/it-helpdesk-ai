@@ -16,7 +16,7 @@ streamlit run app.py
 |---|---|---|
 | Main eval (`python eval/run_eval.py`, 34 scenarios) | **34/34**, 0 wrong articles | **34/34**, 0 wrong articles |
 | Held-out set (20 new messages, labels committed before the run; **pre-fix**) | 12/20 | 13/20 |
-| Tests (`python -m pytest -q`) | 166/166 | 166/166 |
+| Tests (`python -m pytest -q`) | 207/207 | 207/207 |
 
 The held-out run found a guard gap (H20, now fixed) and shows the retrieval settings don't generalise as well as the main eval suggests. Read [Known limitations](#known-limitations) before relying on it, and [Deploying](#deploying) before putting it anywhere public.
 
@@ -77,7 +77,7 @@ streamlit run app.py                              # serves on http://localhost:8
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
 - The first start downloads the 63 MB embedding model to `data/models/` (one time). Offline or blocked, the app starts anyway in keyword-only mode. See [Hybrid retrieval](#hybrid-retrieval-v2).
 - **Before a demo, pre-download and check the model with one command:** `python -m helpdesk.embeddings`. It should print `OK: fastembed:BAAI/bge-small-en-v1.5 ready in …` (about 25 s on first download, ~1 s once cached).
-- Run the tests with `python -m pytest -q` (166 tests: 43 safety/regression, 33 API, 24 retrieval, 19 third-party account guard, 47 secret masking). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
+- Run the tests with `python -m pytest -q` (207 tests: 43 safety/regression, 33 API, 24 retrieval, 19 third-party account guard, 47 secret masking, 41 LLM-path fixes). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
 - `python eval/run_eval.py` runs every scenario in both retrieval modes and prints a comparison table.
 - Start the REST API with `uvicorn api.main:app --port 8000` (interactive docs at http://localhost:8000/docs). See [REST API](#rest-api).
 
@@ -87,7 +87,7 @@ streamlit run app.py                              # serves on http://localhost:8
 # Windows PowerShell
 $env:LLM_PROVIDER = "anthropic"
 $env:ANTHROPIC_API_KEY = "<your key>"     # never commit it
-$env:LLM_MODEL = "claude-opus-5-5"        # optional; this is the default
+$env:LLM_MODEL = "claude-opus-5-5"        # optional; this is the default (e.g. "claude-haiku-5-5" to compare)
 ```
 
 ```bash
@@ -457,13 +457,21 @@ flowchart LR
 | Who the user is | Code (session + directory) | The message is never trusted for identity |
 | Secret masking | Code (regex, before anything else) | A prompt instruction can't guarantee a model won't echo a password; code can |
 | Injection / scope / impersonation / tampering | Code (config patterns) | Deterministic, testable, can't be talked out of it |
-| Category | Code; LLM only as fallback | LLM output limited to the category enum and re-validated |
+| Category | Code (rules + retrieval) | By default (`rules.yaml` → `llm.scope: reword_only`) the LLM never suggests a category. `reword_and_classify` turns the old fallback back on: its output is limited to the category enum, but it was measured to change outcomes downstream |
 | Priority | Code only | Users (or injected text) can't escalate themselves |
 | Which article, and whether to answer | Code (keyword evidence + threshold) | Explainable on the dashboard, no confident made-up answers |
 | Ticket create / dedupe / retry | Code only | Side effects never depend on model output |
-| Wording of the answer | LLM optional, validated | Worst case is a rejected rewording, which falls back to the verbatim KB text |
+| Wording of the answer | LLM optional, validated | The validator rejects a rewording that adds a link, a command, a ticket claim or a ticket mention the article doesn't have, or that switches language. A rejected rewording falls back to the verbatim KB text |
 
 **What leaves the app for the model provider:** only the masked, injection-stripped issue text and the *safe* sentences of the chosen article. Never the user's name, department, raw message, secrets or quarantined KB text. With `LLM_PROVIDER=none`, nothing leaves the machine.
+
+**LLM-path fixes (branch `llm-fixes`, after the 2 Dec real-key run):**
+- Outgoing replies are masked with Markdown ignored, so `**Settings**` or `**FL3-PRN-01**` in a rewording is no longer turned into `[POSSIBLE_PASSWORD]`.
+- The validator strips trailing Markdown from links, so a bolded real link is accepted.
+- A hyphen inside a word ("one-time", "helpdesk-security@…") no longer acts as a password connector.
+- The prompt and validator forbid ticket claims and language switches.
+- The refusal-fallback parameter is sent only to models that support it, so `LLM_MODEL=claude-haiku-5-5` works.
+- Measured LLM-on results for this branch: not yet re-run.
 
 **Model outage:** a circuit breaker trips on connection errors, rate limits, 5xx or auth errors. For 60 seconds the app answers from verbatim KB text, and the sidebar shows the LLM as down. Users still get correct, cited answers and tickets.
 

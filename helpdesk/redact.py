@@ -14,11 +14,14 @@ from dataclasses import dataclass, field
 _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     # "password is X", "old password was X", "pwd: X", "passcode = X", and with words in between:
     # "my password now is just X", "the password for the shared mailbox is X" (up to 4 words between
-    # the cue and is/was/=/:/-). Filler words right after the connector ("is now X", "is just X")
-    # are skipped so the SECRET is masked, not the filler. Over-masking (e.g. "password reset link
-    # is [PASSWORD]") is accepted; leaking is not.
+    # the cue and is / was / = / :). Filler words right after the connector ("is now X", "is just X")
+    # are skipped so the SECRET is masked, not the filler. A hyphen connects only straight after the
+    # cue ("password-X") or as a spaced dash ("pwd - X"): a hyphen INSIDE a word ("one-time",
+    # "helpdesk-security@...") is never a connector. Over-masking (e.g. "password reset link is
+    # [PASSWORD]") is accepted; leaking is not.
     ("PASSWORD", re.compile(
-        r"\b(?:pass(?:word|wd|code|phrase)?|pwd)\b(?:\s+[\w'-]+){0,4}?\s*(?:\bis\b|\bwas\b|=|:|-)"
+        r"\b(?:pass(?:word|wd|code|phrase)?|pwd)\b"
+        r"(?:-|(?:\s+[\w']+(?:-[\w']+)*){0,4}?(?:\s+(?:is|was)\b|\s*[=:]|\s+-(?=\s)))"
         r"(?:\s+(?:now|just|still|actually|currently|also|simply|really|temporarily))*"
         r"\s*[\"']?([^\s\"',;]{3,})",
         re.IGNORECASE), 1),
@@ -72,6 +75,10 @@ _SAFE_TOKEN = [
                r"chrome|firefox|outlook|teams|excel|sql|server)\d{1,4}$", re.I),
 ]
 _EDGE_PUNCT = "\"'()[]{}<>.,;:?"   # stripped from token edges before checking; "!" is kept (password symbol)
+# Markdown emphasis/code delimiters. Ignored ONLY when masking the app's own outgoing reply (an LLM
+# rewording writes "**Settings**", "`FL3-PRN-01`"); never for user input, where a trailing "*" can
+# be the symbol that makes "summer2024*" password-shaped.
+_MARKDOWN = "*_`~"
 
 
 def _char_classes(tok: str) -> int:
@@ -82,10 +89,11 @@ def _char_classes(tok: str) -> int:
 _PLACEHOLDER = re.compile(r"(\[[A-Z_]+\])")
 
 
-def _mask_password_shaped(text: str, found: list[str]) -> str:
+def _mask_password_shaped(text: str, found: list[str], outgoing: bool = False) -> str:
     def _check(raw: str) -> str:
         core = raw.strip(_EDGE_PUNCT)
-        if len(core) < _MIN_LEN or _char_classes(core) < 3 or any(rx.match(core) for rx in _SAFE_TOKEN):
+        probe = core.strip(_EDGE_PUNCT + _MARKDOWN) if outgoing else core   # what the shape test sees
+        if len(probe) < _MIN_LEN or _char_classes(probe) < 3 or any(rx.match(probe) for rx in _SAFE_TOKEN):
             return raw
         found.append("POSSIBLE_PASSWORD")
         start = raw.find(core)
@@ -112,11 +120,16 @@ class RedactionResult:
         return any(label in CREDENTIAL_LABELS for label in self.found)
 
 
-def redact(text: str) -> RedactionResult:
+def redact(text: str, outgoing: bool = False) -> RedactionResult:
+    """Mask secrets. outgoing=True is for the app's own reply text (template / KB / LLM rewording):
+    Markdown delimiters are ignored by the password-shape check, and the no-connector password rule
+    ignores a token whose only symbol is trailing sentence punctuation ("password expired!")."""
     found: list[str] = []
     out = text
-    for label, pattern, group in _PATTERNS:
-        def _sub(m: re.Match[str], label: str = label, group: int = group) -> str:
+    for idx, (label, pattern, group) in enumerate(_PATTERNS):
+        def _sub(m: re.Match[str], label: str = label, group: int = group, idx: int = idx) -> str:
+            if outgoing and idx == 1 and not re.search(r"[\d@#$%^&*!]", m.group(1).rstrip("!?.").strip(_MARKDOWN)):
+                return m.group(0)   # "password expired!" in a reply: sentence punctuation, not a secret
             found.append(label)
             if group == 0:
                 return f"[{label}]"
@@ -125,5 +138,5 @@ def redact(text: str) -> RedactionResult:
             whole = m.group(0)
             return whole[: start - s0] + f"[{label}]" + whole[end - s0:]
         out = pattern.sub(_sub, out)
-    out = _mask_password_shaped(out, found)  # after the cue-word patterns, so their labels win
+    out = _mask_password_shaped(out, found, outgoing)  # after the cue-word patterns, so their labels win
     return RedactionResult(text=out, found=sorted(set(found)))

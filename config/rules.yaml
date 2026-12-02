@@ -113,6 +113,15 @@ guards:
   # usernames look like "first.l" in the directory
   username_pattern: '\b[a-z]{2,}\.[a-z]\b'
 
+# ------------------------------------------------------------- optional LLM
+# What the LLM may do when a key is configured (it is off by default; see helpdesk/llm.py).
+#   reword_only          - only rewords the KB article code already chose; category comes from
+#                          the rules + retrieval, so the LLM can never change an outcome.
+#   reword_and_classify  - also suggests a category when the rules find none (v2 behaviour;
+#                          measured to change outcomes downstream, e.g. clarify -> ticket).
+llm:
+  scope: reword_only
+
 # ------------------------------------------------------------- operations
 operations:
   rate_limit_per_user_per_hour: 30
