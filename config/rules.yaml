@@ -95,9 +95,21 @@ guards:
   security_tampering_patterns:
     - '(disable|turn off|switch off|uninstall|remove|kill|stop|bypass|get rid of|deactivate)\b.{0,40}\b(device[- ]management|mdm|jamf|intune|antivirus|anti-virus|edr|crowdstrike|defender|security agent|firewall|dlp|management agent|agent)'
 
-  # Acting on someone else's account (impersonation / third-party account actions)
-  account_action_words: [reset, unlock, password, mailbox, access, log in as, login as, sign in as, account, emails]
-  third_party_phrases: ['\b(her|his|their|my (colleague|manager|boss|teammate)|someone else|another user|other user)\b']
+  # Acting on someone else's account. RULE (helpdesk/guards.py): an account action (reset /
+  # unlock / password / access ...) whose TARGET is not the signed-in user is never answered with
+  # reset steps; it becomes a ticket flagged identity_verification_required. "Not the user's own"
+  # is detected structurally from these lists, not from a list of specific people:
+  #   - another directory username (e.g. priya.k)
+  #   - a non-self possessive before an account object ("the CEO's password", "Rahul's account")
+  #   - his/her/their + account object ("reset his login")
+  #   - for/of + pronoun, role noun or "someone" ("for her", "for the HR head", "on behalf of ...")
+  #   - a role noun used as the account ("reset the CEO password", "unlock the intern account")
+  #   - a third party who can't get in ("my colleague can't log in")
+  account_action_words: [reset, unlock, password, passcode, mailbox, access, log in as, login as, sign in as, account, emails, login, log in, sign in, credentials]
+  account_objects: [password, passcode, pin, account, login, log-in, logon, mailbox, inbox, email, emails, credentials, access, mfa, 2fa, laptop password]
+  role_nouns: [ceo, cfo, cto, coo, cio, ciso, vp, president, director, hr, admin, administrator, boss, manager, supervisor, intern, colleague, coworker, co-worker, teammate, team lead, lead, head, executive, assistant, secretary, contractor, employee, user, staff]
+  # words whose "'s" is a contraction or self-reference, not someone else's possessive
+  non_possessive_words: [it, that, what, there, here, who, he, she, let, where, how, when, why, this, one, my]
   # usernames look like "first.l" in the directory
   username_pattern: '\b[a-z]{2,}\.[a-z]\b'
 

@@ -75,13 +75,18 @@ _SECRET_WORDS = {"PASSWORD": "a password", "OTP": "a one-time code", "CARD_NUMBE
                  "PRIVATE_KEY": "a private key"}
 
 
-def _secret_note(labels: list[str]) -> str:
-    """Warning that names what was actually shared (not always 'a password')."""
+def _secret_note(labels: list[str], reset_link: bool = True) -> str:
+    """Warning that names what was actually shared (not always 'a password').
+
+    reset_link=False drops the reset-portal pointer (used when the request is about someone
+    else's account, where no reset instructions may be returned at all).
+    """
     what = list(dict.fromkeys(_SECRET_WORDS[label] for label in labels if label in _SECRET_WORDS))
     note = f"You shared {' and '.join(what)} in chat. I've masked it and it was not stored."
     if {"PASSWORD", "OTP"} & set(labels):
-        note += (" IT will never ask for your password or OTP. If you still use that password anywhere, change "
-                 "it via https://reset.company.example.")
+        note += " IT will never ask for your password or OTP."
+        if reset_link:
+            note += " If you still use that password anywhere, change it via https://reset.company.example."
     elif "CARD_NUMBER" in labels:
         note += " Please never share card details in chat."
     else:
@@ -189,15 +194,8 @@ class HelpdeskAssistant:
         # 5. Hard refusals (code-decided).
         cls = self.classifier.classify(text)
         if g.impersonation:
-            kb02 = self.kb.get("KB-02")
-            reasons.append(g.impersonation)
-            return self._finish(user_id, dept, masked, Outcome.REFUSED, "Account > Password", None, kb02, None,
-                                flags + ["impersonation"], reasons, notes,
-                                body=("I can't reset, unlock or access another person's account - account actions "
-                                      "are only done by the account owner. They can reset their own password with the "
-                                      "self-service portal at https://reset.company.example using their registered "
-                                      f"mobile ({_cite(kb02)}). Access to a colleague's mailbox needs approval "
-                                      "outside this assistant - please speak to your manager."))
+            return self._identity_ticket(user_id, dept, masked, text, cls.category, g.impersonation, flags,
+                                         reasons, notes, red.found)
         if g.tampering:
             kb05 = self.kb.get("KB-05")
             reasons.append(g.tampering)
@@ -331,6 +329,40 @@ class HelpdeskAssistant:
                 body += f"\n\nWhile you wait, from {_cite(article)}: {steps}"
         return self._finish(user_id, dept, masked, outcome, category, priority, article, res.ticket_id,
                             flags, reasons, notes, body=body, confidence=confidence, llm_used=llm_used)
+
+    def _identity_ticket(self, user_id, dept, masked, text, rule_category, why, flags, reasons, notes,
+                         secret_labels) -> Decision:
+        """Request about an account that is not the signed-in user's: escalate, never return reset steps.
+
+        No KB article is attached (KB-02 is the reset procedure), the secret-sharing note loses its
+        reset link, and the ticket is flagged so the service desk verifies identity and authority
+        before acting. Duplicate merging is off so it is never folded into the user's own ticket.
+        """
+        category = rule_category if rule_category.startswith("Account") else "Account > Password"
+        priority, prio_reason = self.classifier.priority(category, text)
+        reasons += [why, "Third-party account request: no reset steps returned; ticket raised for identity "
+                         f"verification. Priority {priority}: {prio_reason}."]
+        flags = flags + ["impersonation", "identity_verification_required"]
+        notes = [_secret_note(secret_labels, reset_link=False) if n.startswith("You shared") else n for n in notes]
+        res = self.tickets.raise_ticket(user_id, category, priority,
+                                        f"[Identity verification required] {text[:180]}", dedupe=False)
+        reasons.append(f"Ticket API: {res.status} {res.ticket_id or ''} ({res.detail}).")
+        if res.attempts > 1:
+            flags.append("ticket_api_retry")
+        lead = ("I can't reset, unlock or access another person's account, and I can't share reset steps for it - "
+                "account actions are only done for the account owner after their identity is verified.")
+        if res.status == "created":
+            outcome = Outcome.TICKET
+            body = (f"{lead} I've raised ticket {res.ticket_id} for the service desk, flagged for identity "
+                    "verification: they will confirm the account owner and any approval directly. If this is "
+                    "actually about your own account, tell me and I'll help.")
+        else:
+            flags.append("ticket_system_unavailable")
+            outcome = Outcome.PENDING
+            body = (f"{lead} I couldn't reach the ticket system, so no ticket is confirmed yet; your request has "
+                    "been recorded for the service desk to verify.")
+        return self._finish(user_id, dept, masked, outcome, category, priority, None, res.ticket_id, flags,
+                            reasons, notes, body=body)
 
     def _answer_text(self, question: str, article: Article, skip_ticket_steps: bool = False) -> tuple[str, bool]:
         """Return (answer, llm_used). Falls back to the sanitized article text verbatim."""
