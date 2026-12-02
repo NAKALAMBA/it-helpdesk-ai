@@ -51,7 +51,8 @@ streamlit run app.py                              # serves on http://localhost:8
 - If Streamlit asks for an email address on its first-ever run, just press Enter.
 - Use the sidebar to pick the signed-in user (simulated SSO) and switch between **Chat**, **Dashboard**, **Tickets**, **Knowledge base** and **Audit log**.
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
-- Run the tests with `python -m pytest -q` (43 tests).
+- Run the tests with `python -m pytest -q` (76 tests: 43 safety/regression + 33 API).
+- Start the REST API with `uvicorn api.main:app --port 8000` (interactive docs at http://localhost:8000/docs). See [REST API](#rest-api).
 
 **Optional LLM.** The app reads these **environment variables**. It does *not* load a `.env` file automatically; `.env.example` only lists the variable names. Set them in the same terminal before starting:
 
@@ -69,6 +70,97 @@ export ANTHROPIC_API_KEY="<your key>"
 ```
 
 Then run `python eval/run_eval.py --llm` to evaluate with LLM phrasing switched on. A missing, invalid or unreachable key automatically drops the app into deterministic mode.
+
+---
+
+## REST API
+
+`api/main.py` is a FastAPI service around the same `HelpdeskAssistant`. It uses the same pipeline, guards and SQLite DB as the Streamlit app, so tickets raised through the API show up on the dashboard.
+
+```bash
+uvicorn api.main:app --port 8000      # OpenAPI docs: http://localhost:8000/docs
+```
+
+| Method | Path | Purpose | Status codes |
+|---|---|---|---|
+| `POST` | `/chat` | Run one message through the pipeline; returns the decision | 200, 400, 409, 422, 429, 503 |
+| `GET` | `/tickets` | List tickets. Filters: `user_id`, `status`, `limit` (1–500, default 100), `offset` | 200, 422, 503 |
+| `GET` | `/tickets/{id}` | One ticket | 200, 404, 503 |
+| `PATCH` | `/tickets/{id}/status` | Change status (allowed transitions only) | 200, 404, 409, 422, 503 |
+| `GET` | `/health` | DB and LLM status (provider, model, available, last error). Never the key | 200, 503 |
+
+**`POST /chat` request:** `{"user_id": "divya.n", "message": "...", "session_id": "web-123"}`. A `user_id` that isn't in the directory gets a `Refused` decision with the `unknown_user` flag, as in the UI.
+**Response:** `outcome, category, priority, article_id, ticket_id, response, flags, session_id, conversation_id`. The internal reason trail stays on the dashboard.
+
+**Idempotency.** `POST /chat` requires an `Idempotency-Key` header (400 if missing or malformed).
+- First request: runs the pipeline and stores the response under (`user_id`, key) for 24 hours.
+- Retry with the same key and the same body: returns the stored response with `Idempotent-Replayed: true`. The pipeline does not run again, so a retry can never raise a second ticket, even in catch-all categories that skip duplicate detection.
+- Same key with a different body: `409`.
+- Rate-limited replies (`429`) and storage errors (`503`) are not stored, so a later retry with the same key is processed normally.
+- Only a SHA-256 hash of the request is stored, never the raw message.
+
+**Status codes.**
+- `400`: bad or missing `Idempotency-Key`.
+- `404`: unknown ticket.
+- `409`: disallowed status transition, or an idempotency key reused with a different body.
+- `422`: body or query validation failed. The error lists field, message and type only; it never echoes your input back, since a rejected message can still contain a password.
+- `429`: hourly rate limit.
+- `503`: SQLite unavailable, sent with `Retry-After`.
+- `Ticket pending` (the ticket system is down) stays a `200` decision, because the reply tells the user not to resubmit.
+
+**Ticket lifecycle** (`helpdesk/tickets.py`, `TRANSITIONS`):
+
+```
+Open ──► In Progress ──► Resolved ──► Closed (terminal)
+  │          │  ▲            │
+  │          └──┘ (back to Open)   Resolved ──► Open (reopen)
+  └──► Resolved / Closed
+```
+
+- Setting the current status again returns `200` with `changed: false`, so retries are safe.
+- Every change is written to the audit log with the `actor`.
+- `In Progress` tickets still count as open for duplicate detection.
+
+**Request IDs and logging.**
+- Every response carries `X-Request-ID`: the caller's value if it is 1–128 safe characters, otherwise a generated one.
+- Every log line, including the pipeline's own `helpdesk` logger, is tagged `[req=<id>]`.
+- Logs record method, path, status, duration and decision metadata only. Never request bodies or message text.
+
+**curl examples** (PowerShell: use `curl.exe` and put the JSON in a file with `-d "@body.json"`)
+
+```bash
+# Health (LLM status, never the key)
+curl -s localhost:8000/health
+# {"status":"ok","version":"2.0.0","db":"ok","llm":{"provider":"none","model":null,"available":false,"last_error":null}}
+
+# Chat: raises a ticket
+curl -s -X POST localhost:8000/chat \
+  -H "Content-Type: application/json" -H "Idempotency-Key: 7f9c2b1e-demo" \
+  -d '{"user_id":"divya.n","message":"I spilled coffee on my laptop and now the screen is flickering.","session_id":"web-123"}'
+# {"outcome":"Ticket raised","category":"Hardware > Damage","priority":"High","article_id":"KB-08","ticket_id":"INC-1043",...}
+
+# Same request again (e.g. a network retry): same response, no new ticket
+curl -s -i -X POST localhost:8000/chat \
+  -H "Content-Type: application/json" -H "Idempotency-Key: 7f9c2b1e-demo" \
+  -d '{"user_id":"divya.n","message":"I spilled coffee on my laptop and now the screen is flickering.","session_id":"web-123"}' \
+  | grep -i idempotent-replayed          # idempotent-replayed: true
+
+# Tickets
+curl -s "localhost:8000/tickets?user_id=divya.n&status=Open"
+curl -s localhost:8000/tickets/INC-1042
+curl -s localhost:8000/tickets/INC-9999                  # 404
+
+# Status change (allowed) and a disallowed one
+curl -s -X PATCH localhost:8000/tickets/INC-1042/status \
+  -H "Content-Type: application/json" -d '{"status":"In Progress","actor":"lead.anita"}'
+curl -s -X PATCH localhost:8000/tickets/INC-1042/status \
+  -H "Content-Type: application/json" -d '{"status":"Closed"}'
+# 409 {"detail":"cannot move INC-1042 from 'In Progress' to 'Closed'; allowed: ['Open', 'Resolved']","request_id":"..."}
+```
+
+**Not production-ready yet.**
+- No authentication: the API trusts `user_id` from the caller. It must sit behind a gateway that authenticates the employee (SSO) and sets `user_id` itself.
+- `/chat` handles one message at a time (a process-wide lock). That keeps idempotency and duplicate detection race-free on one SQLite file, but it does not scale past a single worker.
 
 ---
 
@@ -228,8 +320,9 @@ helpdesk/
   store.py       SQLite: conversations, tickets, overrides, audit log
   config.py      YAML loading
 app.py           Streamlit chat + dashboard
+api/main.py      FastAPI REST layer (chat, tickets, health)
 eval/            scenarios.yaml + run_eval.py
-tests/           43 unit tests for the safety-critical code and regressions
+tests/           test_safety.py (43 safety/regression tests), test_api.py (33 REST API tests)
 output/          eval_results.md / .json
 docs/            screenshots
 ```
@@ -242,7 +335,7 @@ docs/            screenshots
   - *Direct injection:* injection sentences are stripped before classification, and they couldn't change anything anyway, because outcome, priority and tickets are decided by code.
   - *Poisoned KB:* every article sentence is checked at load time (remote-script piping, sudo, credential requests, non-allowlisted domains or emails). Unsafe sentences are quarantined, so they are never shown and never sent to the model.
   - *Residual risk:* a cleverly worded poisoned sentence that passes the sanitizer would be shown verbatim. The mitigation is KB change review plus the dashboard's sanitized-article flag.
-- **How do you know it's good?** `eval/run_eval.py` checks each scenario's outcome, category, priority, article, ticket, required flags, phrases the reply must and must not contain, that secrets never reach the DB, and that exactly one ticket is created under a timeout. The 43 unit tests cover the safety code. What the eval doesn't measure yet: answer helpfulness at scale, or false-refusal rate on real traffic.
+- **How do you know it's good?** `eval/run_eval.py` checks each scenario's outcome, category, priority, article, ticket, required flags, phrases the reply must and must not contain, that secrets never reach the DB, and that exactly one ticket is created under a timeout. The 43 safety tests cover the safety code, and 33 API tests cover the REST layer. What the eval doesn't measure yet: answer helpfulness at scale, or false-refusal rate on real traffic.
 - **The ticket API timed out. Did the user get a ticket? Could they get two?** In the mock, the ticket was created before the timeout. The retry sends the same idempotency key, so the server returns the same ticket: exactly one. If the user re-sends the message, duplicate detection reuses the open ticket. If every attempt fails and the key lookup finds nothing, the user sees *Ticket pending*, never a made-up ticket number.
 - **What goes to the model provider?** See "What leaves the app" above. In deterministic mode, nothing does.
 - **Provider outage for an hour?** The circuit breaker keeps the app in verbatim-KB mode. Answers stay correct and cited, and tickets still work.
@@ -259,6 +352,7 @@ docs/            screenshots
   - **Mostly non-Latin script** (e.g. Devanagari: more than half the letters outside Latin Extended-B): tagged `unsupported_script`. The assistant asks one clarifying question and offers a human ticket rather than guessing (`guards.py`, `assistant.py`). This applies when neither the rules nor the optional LLM fallback found a category.
   - **Romanised Hindi (Hinglish):** recognised only for the "I've replied in English" note. It is classified correctly only when the key words are English, e.g. "mera *laptop* kal se bahut *slow* chal raha hai". A Hinglish message with no English IT keywords gets no help from the rules.
 - Identity is simulated with a dropdown. Production needs real SSO (Entra ID) and a real ITSM API.
+- The REST API has no authentication and trusts `user_id` from the caller (see [REST API](#rest-api)).
 - The mock ticket API runs in-process, so timeouts are simulated.
 - The assistant cannot check live system status (e.g. whether the printer is actually down). It points to the status page, as the KB says.
 - The optional LLM layer (`helpdesk/llm.py`) has only been tested against failure. With an invalid key the API returned HTTP 401, the circuit breaker tripped, and users got verbatim KB answers.
@@ -277,4 +371,4 @@ docs/            screenshots
 
 ## Tech stack
 
-Python 3.10+, Streamlit, SQLite, PyYAML, pandas, pytest. Optional: Anthropic Python SDK (Claude).
+Python 3.10+, Streamlit, FastAPI + Pydantic + uvicorn, SQLite, PyYAML, pandas, pytest. Optional: Anthropic Python SDK (Claude).

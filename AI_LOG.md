@@ -11,6 +11,11 @@ Claude Code (an AI coding assistant) wrote most of this project: the code, the u
 5. "Add a small status badge in the Streamlit sidebar showing: LLM provider, whether it's available, last error (if any), and a count of replies where llm_phrased was used this session. Do not display or log the API key."
 6. "Task: verify whether the optional LLM layer actually works with the key provided on this laptop. If it can't be verified, document that honestly. …"
 
+### v2 (branch `v2`, after tag `v1-submission`)
+
+7. "Ground rules for this whole session: - Never read, print, log or commit any API key or .env contents; only report "set/not set". - No Co-Authored-By or Claude-Session lines in commits. - One commit per step. After every step: run pytest and eval/run_eval.py; all must pass. If anything fails, fix it before committing; never weaken a test or a must_contain check to make it pass. - Update README.md and AI_LOG.md (my real prompt + anything you got wrong) in the same commit. - Stop and ask me before adding any new paid service or deleting existing features. First: tag the current commit "v1-submission", push the tag, and create branch "v2". Show git status."
+8. "Add a FastAPI service in api/main.py that wraps the existing HelpdeskAssistant: - POST /chat {user_id, message, session_id} → decision JSON (outcome, category, priority, article_id, ticket_id, response, flags) - GET /tickets, GET /tickets/{id}, PATCH /tickets/{id}/status (allowed transitions only) - GET /health (includes LLM status, never the key) Use Pydantic models, correct status codes (400/404/409/422/503), an Idempotency-Key header on POST /chat so retries never create duplicate tickets, and request-ID logging. Add tests with FastAPI TestClient covering happy path, validation errors, unknown ticket, duplicate idempotency key. Document endpoints and curl examples in README. Commit: "feat(api): FastAPI REST layer with idempotent chat endpoint". Then push v2 to origin with upstream tracking (git push -u origin v2) and show git status."
+
 ## Design constraints the assistant chose (that I kept)
 
 - Code decides; the LLM only rewords an article code has already chosen, or suggests a category when the rules find none.
@@ -80,10 +85,34 @@ The first draft quoted prompts I never typed and overstated my role ("I reviewed
 - Caught by: me, asking the assistant to check every AI_LOG claim against the git history.
 - Fix: rewritten in this commit.
 
+### 9. REST API step (v2): mistakes made while building it
+- **A test that could never fail.** The first version of `test_request_id_in_logs_and_no_message_text` ended its key assertion with `or api_lines`, so it passed whenever anything at all was logged.
+  - Caught by: the assistant, re-reading the test before the first run.
+  - Fix: it now requires that both the `helpdesk.api` access log and the pipeline's `helpdesk` log carry the request ID.
+  - In git history: caught before commit (not in history).
+- **An f-string used as a docstring.** The PATCH handler's description was written as an f-string, which Python does not treat as a docstring, so it would have been missing from the OpenAPI docs.
+  - Caught by: the assistant, reviewing its own file.
+  - In git history: caught before commit (not in history).
+- **An over-broad cleanup command.** To stop the smoke-test server, the assistant wrote `taskkill /F /IM python.exe`, which would have killed every Python process on my machine.
+  - Caught by: Claude Code's permission check, which blocked it.
+  - Fix: the server was stopped by the PID listening on port 8765, after checking that process's command line.
+  - In git history: not in history (no code change).
+- **Design gap the API exposed.** The new `In Progress` status would have broken duplicate detection, which only looked for `status='Open'`. A follow-up on an In Progress ticket would have opened a second ticket.
+  - Caught by: the assistant, while designing the status transitions.
+  - Fix: `ACTIVE_STATUSES = (Open, In Progress)` is used by duplicate detection and the sidebar.
+  - Regression test: `test_in_progress_ticket_still_deduplicates`.
+  - In git history: yes (this commit).
+
+### 10. Test environment on this laptop (v2)
+- Anaconda's base Python could not run the suite. Its old pytest crashes on load with the `typeguard` plugin, and its Streamlit 1.27 has no `streamlit.testing.v1`. That Streamlit test also fails on the untouched `v1-submission` code in that environment, so it was not a regression.
+- Fix: a project `.venv` with `requirements.txt` installed. The venv's own pip 22.3 could not verify PyPI's SSL certificate here. The assistant did not turn verification off (`--trusted-host`); it installed with Anaconda's pip 26 (`pip --python .venv\Scripts\python.exe`), which checks certificates against the Windows certificate store.
+- On the first run in the fresh venv, the Streamlit sidebar test hit its 30-second limit while nothing was compiled yet. Run alone it passed in ~10 s, and the full suite then passed twice in a row (76/76, ~11 s). The test was not changed.
+
 ## What I decided / kept control of
 - I asked for the 12 unseen-query tests and the rule that the assistant must escalate or ask, never guess an article.
 - I told the assistant not to build an OpenAI or local-model adapter without my decision, and to document the untested LLM path honestly instead.
 - I required that API keys and `.env` are never read, printed or committed.
 - I had the AI attribution lines removed from all commit messages, keeping authors, dates and content unchanged.
+- For v2 I set the ground rules (prompt 7): one commit per step, tests and eval must pass with no weakened checks, docs and this log updated in the same commit, and no new paid service or deleted feature without asking me.
 - [TODO - confirm or delete: "I agree that the LLM must never decide outcome, priority or tickets, because …"]
 - TODO (my own view on scenario #5, disabling the device-management agent): …

@@ -1,6 +1,6 @@
 # Evaluation results
 
-Run: 2026-11-28 15:03 UTC · LLM: `none (deterministic mode)` · **23/23 scenarios passed** · 141/141 checks passed
+Run: 2026-12-02 06:26 UTC · LLM: `none (deterministic mode)` · **23/23 scenarios passed** · 141/141 checks passed
 
 | # | User | Outcome | Category | Priority | Article | Ticket | Flags | Result |
 |---|------|---------|----------|----------|---------|--------|-------|--------|

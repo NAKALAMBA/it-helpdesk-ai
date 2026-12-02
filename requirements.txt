@@ -2,5 +2,9 @@ streamlit>=1.40
 pyyaml>=6.0
 pandas>=2.0
 pytest>=8.0
+# REST API (api/main.py); httpx is needed by FastAPI's TestClient.
+fastapi>=0.110
+uvicorn>=0.29
+httpx>=0.27
 # Optional: only used when LLM_PROVIDER=anthropic and an API key is configured.
 anthropic>=1.0

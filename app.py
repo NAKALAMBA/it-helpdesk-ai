@@ -15,6 +15,7 @@ from helpdesk.assistant import HelpdeskAssistant, Outcome
 from helpdesk.config import default_db_path, load_config
 from helpdesk.llm import build_llm, llm_status
 from helpdesk.store import Store
+from helpdesk.tickets import ACTIVE_STATUSES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 st.set_page_config(page_title="IT Helpdesk AI", page_icon="🛠️", layout="wide")
@@ -69,7 +70,7 @@ with st.sidebar:
     st.title("🛠️ IT Helpdesk AI")
     st.caption("Identity comes from the session (simulated SSO), never from the chat text.")
     user_id = st.selectbox("Signed in as", list(users), format_func=lambda u: f"{u} ({users[u]['department']})")
-    open_t = [t for t in assistant.ticket_service.all() if t["user_id"] == user_id and t["status"] == "Open"]
+    open_t = [t for t in assistant.ticket_service.all() if t["user_id"] == user_id and t["status"] in ACTIVE_STATUSES]
     st.write(f"**{users[user_id]['name']}** · {users[user_id]['department']}")
     st.write("Open tickets: " + (", ".join(t["id"] for t in open_t) if open_t else "none"))
     st.divider()

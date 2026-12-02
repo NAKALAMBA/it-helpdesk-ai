@@ -25,6 +25,25 @@ class TicketTimeout(Exception):
     pass
 
 
+class TicketNotFound(LookupError):
+    pass
+
+
+class InvalidTransition(ValueError):
+    pass
+
+
+# Ticket lifecycle. "Open" and "In Progress" count as active for duplicate detection.
+STATUSES = ("Open", "In Progress", "Resolved", "Closed")
+ACTIVE_STATUSES = ("Open", "In Progress")
+TRANSITIONS: dict[str, set[str]] = {
+    "Open": {"In Progress", "Resolved", "Closed"},
+    "In Progress": {"Open", "Resolved"},
+    "Resolved": {"Closed", "Open"},   # Open = reopen
+    "Closed": set(),                  # terminal
+}
+
+
 class TicketService:
     """Stand-in for a real ITSM API (ServiceNow / Jira SM)."""
 
@@ -66,8 +85,8 @@ class TicketService:
         return rows[0]["id"] if rows else None
 
     def open_ticket_for(self, user: str, category: str) -> dict | None:
-        rows = self.store.query("SELECT * FROM tickets WHERE user_id=? AND category=? AND status='Open' "
-                                "ORDER BY created_at DESC", (user, category))
+        rows = self.store.query("SELECT * FROM tickets WHERE user_id=? AND category=? AND status IN (?,?) "
+                                "ORDER BY created_at DESC", (user, category, *ACTIVE_STATUSES))
         return rows[0] if rows else None
 
     def add_note(self, ticket_id: str, note: str) -> None:
@@ -78,6 +97,31 @@ class TicketService:
 
     def all(self) -> list[dict]:
         return self.store.query("SELECT * FROM tickets ORDER BY created_at DESC")
+
+    def get(self, ticket_id: str) -> dict | None:
+        rows = self.store.query("SELECT * FROM tickets WHERE id=?", (ticket_id,))
+        return rows[0] if rows else None
+
+    def set_status(self, ticket_id: str, new_status: str, actor: str) -> tuple[dict, bool]:
+        """Move a ticket along TRANSITIONS. Returns (ticket, changed).
+
+        Setting the current status again is a no-op (safe to retry). Raises TicketNotFound
+        or InvalidTransition; every real change is written to the audit log.
+        """
+        if new_status not in STATUSES:
+            raise InvalidTransition(f"unknown status {new_status!r}; expected one of {list(STATUSES)}")
+        ticket = self.get(ticket_id)
+        if ticket is None:
+            raise TicketNotFound(ticket_id)
+        old = ticket["status"]
+        if new_status == old:
+            return ticket, False
+        if new_status not in TRANSITIONS.get(old, set()):
+            raise InvalidTransition(f"cannot move {ticket_id} from {old!r} to {new_status!r}; allowed: "
+                                    f"{sorted(TRANSITIONS.get(old, set())) or 'none (terminal)'}")
+        self.store._exec("UPDATE tickets SET status=? WHERE id=? AND status=?", (new_status, ticket_id, old))
+        self.store.audit(actor, "ticket_status", {"ticket": ticket_id, "old": old, "new": new_status})
+        return self.get(ticket_id), True
 
 
 @dataclass
