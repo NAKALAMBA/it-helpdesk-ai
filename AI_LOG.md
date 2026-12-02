@@ -189,6 +189,13 @@ The first draft quoted prompts I never typed and overstated my role ("I reviewed
 
 ### 16. Final round (v2)
 - **Stray bracket fixed.** The password-shape pass now splits each token on exact `[LABEL]` placeholders and checks only the text around them. It splits only on exact placeholders, so a password containing brackets ("Pa[ss]word1!") is still checked as one token. Tests were added for "password-protected" and "password:hunter22!" (clean text, secret nowhere).
+- **Secret scan** of all 20 commits on all branches (gitleaks is not installed, so a pattern scan over `git log -p --all`; values never printed):
+  - Every key or token pattern hit is a test fixture: fake `sk-ant-` / `ghp_` / `Bearer` strings in tests, and a dummy `secret` variable in `test_validation_error_does_not_echo_secret`.
+  - `.env` was never committed. `.env.example` has an empty key, plus a DB path and a model name.
+  - Nothing under `data/` was ever committed. `.env` and `data/` (including `data/models/`) are git-ignored.
+  - No history rewrite was needed.
+  - The made-up passwords in the eval scenarios and tests (e.g. "Summer@2026") are test data by design.
+- **Deploying notes are unverified.** The README's Deploying section relies on Streamlit Community Cloud exposing top-level secrets as environment variables. That is from Streamlit's documentation; nothing was deployed.
 
 ## What I decided / kept control of
 - I asked for the 12 unseen-query tests and the rule that the assistant must escalate or ask, never guess an article.

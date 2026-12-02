@@ -1,5 +1,29 @@
 # IT Helpdesk AI Assistant
 
+An IT helpdesk assistant for employees, with a review dashboard for the helpdesk lead. It reads an IT issue typed in chat and does one of three things: answers from an approved knowledge base with a citation, raises a ticket, or refuses and explains why. **Code decides; the model only helps.** Every outcome, priority, refusal and ticket comes from config-driven rules. Retrieval combines keywords with a small local embedding model (no data leaves the machine). An optional LLM can only reword an already-chosen article or suggest a category. Secrets are masked before anything is stored, requests about someone else's account go to a human for identity verification, and every decision keeps a reason trail the lead can review and override. It also has a FastAPI REST layer with idempotent ticket creation.
+
+**Quickstart** (Windows PowerShell; on macOS/Linux use `source .venv/bin/activate` and `export`):
+
+```powershell
+python -m venv .venv; .venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python -m helpdesk.embeddings                                          # one-time 63 MB model download + check
+$env:LLM_PROVIDER = "anthropic"; $env:ANTHROPIC_API_KEY = "<your key>"  # optional; skip for deterministic mode
+streamlit run app.py
+```
+
+| Result | Keyword-only | Hybrid (default) |
+|---|---|---|
+| Main eval (`python eval/run_eval.py`, 34 scenarios) | **34/34**, 0 wrong articles | **34/34**, 0 wrong articles |
+| Held-out set (20 new messages, labels committed before the run; **pre-fix**) | 12/20 | 13/20 |
+| Tests (`python -m pytest -q`) | 166/166 | 166/166 |
+
+The held-out run found a guard gap (H20, now fixed) and shows the retrieval settings don't generalise as well as the main eval suggests. Read [Known limitations](#known-limitations) before relying on it, and [Deploying](#deploying) before putting it anywhere public.
+
+---
+
+## Overview
+
 An AI helpdesk assistant with a review dashboard. It takes an employee's IT issue as a chat message, classifies it, and then does one of three things:
 
 - **answers from the approved knowledge base**, citing the article
@@ -544,6 +568,17 @@ docs/            screenshots
   - The output validator (`validate_phrasing`) and the key-safe sidebar status badge are covered by unit tests with stubbed inputs only.
   - All 34 evaluation scenarios run in deterministic mode, which is the mode the app falls back to on any LLM error.
 - Hybrid retrieval thresholds were tuned on a small set and don't match VPN paraphrases (see [What doesn't work](#what-doesnt-work)). The first start needs network access to download the model; after that it works offline.
+
+## Deploying
+
+**Not deployed.** This is what a deployment to Streamlit Community Cloud would involve. It has not been tried.
+
+- **App:** point Community Cloud at this repo, branch `main`, entry file `app.py`. Dependencies come from `requirements.txt` (fastembed, faiss-cpu and onnxruntime all have Linux wheels).
+- **API key via `st.secrets`:** put `LLM_PROVIDER = "anthropic"` and `ANTHROPIC_API_KEY = "…"` as top-level entries in the app's Secrets settings, never in the repo. Community Cloud also exposes top-level secrets as environment variables, which is what `helpdesk/llm.py` reads, so no code change should be needed (from Streamlit's documentation; not verified here). Without a key the app runs in deterministic mode.
+- **Model download on first boot:** each fresh container downloads the 63 MB embedding model (~25 s) on first start. If it fails, the app runs in keyword fallback and the sidebar badge turns amber.
+- **Storage is ephemeral:** the SQLite file (conversations, tickets, overrides, audit log) and the model cache are lost whenever the container restarts or redeploys. A real deployment needs an external database and a real ticket system.
+- **Needs authentication before going public.** Identity is a sidebar dropdown (simulated SSO), so anyone could act as any user and see the helpdesk-lead dashboard. Put it behind real SSO, or at minimum restrict viewers in the Community Cloud sharing settings.
+- **Needs a spending cap before going public.** Set a monthly limit on the Anthropic key. The app's per-user rate limit doesn't protect the key if anyone can pick any user.
 
 ## Next steps
 
