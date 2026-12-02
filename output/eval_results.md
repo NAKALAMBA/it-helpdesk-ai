@@ -1,13 +1,13 @@
 # Evaluation results
 
-Run: 2026-12-02 07:30 UTC · Retrieval: `hybrid` · LLM: `none (deterministic mode)` · **34/34 scenarios passed** · 196/196 checks passed
+Run: 2026-12-02 07:35 UTC · Retrieval: `hybrid` · LLM: `none (deterministic mode)` · **34/34 scenarios passed** · 196/196 checks passed
 
 ## Retrieval comparison
 
 | Retrieval | Scenarios passed | Hybrid-ideal answers | Wrong-article count | Avg latency | Median latency | Startup |
 |---|---|---|---|---|---|---|
-| keyword | 34/34 | 26/34 | 0 | 18.8 ms | 10.5 ms | 55 ms |
-| hybrid | 34/34 | 34/34 | 0 | 19.7 ms | 14.3 ms | 8565 ms |
+| keyword | 34/34 | 26/34 | 0 | 16.1 ms | 10.0 ms | 71 ms |
+| hybrid | 34/34 | 34/34 | 0 | 23.9 ms | 15.1 ms | 6530 ms |
 
 | # | Message | Keyword | Hybrid |
 |---|---|---|---|

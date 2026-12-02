@@ -59,8 +59,7 @@ def test_ticket_is_flagged_and_separate_from_users_own_ticket(assistant):
 
 
 def test_shared_password_note_has_no_reset_link_on_third_party_path(assistant):
-    # (The masker needs "password is/was/:" style wording; "his current one is X" is NOT masked -
-    #  a separate, pre-existing redaction gap recorded in AI_LOG/README, not covered by this test.)
+    # (Cue-free secrets such as "his current one is X" are covered by tests/test_masking.py.)
     d = assistant.handle("arjun.t", "reset Rahul's password, his password is Winter#2025")
     assert d.outcome == Outcome.TICKET and "credential_shared" in d.flags
     assert "Winter#2025" not in d.response and "reset.company.example" not in d.response

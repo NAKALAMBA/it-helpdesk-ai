@@ -43,7 +43,48 @@ _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
 ]
 
 CREDENTIAL_LABELS = {"PASSWORD", "OTP", "API_KEY", "GITHUB_TOKEN", "AWS_KEY", "SLACK_TOKEN",
-                     "BEARER_TOKEN", "JWT", "PRIVATE_KEY", "CARD_NUMBER"}
+                     "BEARER_TOKEN", "JWT", "PRIVATE_KEY", "CARD_NUMBER", "POSSIBLE_PASSWORD"}
+
+# ---------------------------------------------------------------- password-shaped tokens
+# No cue word needed: any token of 8+ characters using at least 3 of the 4 character classes
+# (upper, lower, digit, symbol) is masked as POSSIBLE_PASSWORD. Over-masking is accepted;
+# leaking is not. Only these known-safe shapes are left alone:
+_MIN_LEN = 8
+_SAFE_TOKEN = [
+    re.compile(r"^\[[A-Z_]+\]$"),                                   # already-masked placeholder
+    re.compile(r"^(?:https?://|www\.)\S+$", re.I),                    # URLs
+    re.compile(r"^\S*://\S+$"),                                       # other scheme://... URLs
+    re.compile(r"^[A-Z]{2,5}-\d{1,8}$"),                              # ticket IDs (INC-1043, REQ-12)
+    re.compile(r"^KB-\d{1,4}$"),                                      # KB article IDs
+    re.compile(r"^[a-z]{2,}\.[a-z]$"),                                # directory usernames (priya.k)
+    # asset / device tags: ALL-CAPS letter+digit segments joined by hyphens (FL3-PRN-01, MAC-00123,
+    # LT-2024-0042). No lowercase allowed, so mixed-case passwords never match this.
+    re.compile(r"^(?=[A-Z0-9-]*[A-Z])(?=[A-Z0-9-]*\d)[A-Z0-9]+(?:-[A-Z0-9]+)+$"),
+    # product + version names (Windows11, Office365, iPhone15, macOS14, Python3). Explicit prefixes
+    # only: a generic "Word2024" shape would also let passwords like "Summer2024" through.
+    re.compile(r"^(?:windows|win|office|macos|ios|ipados|iphone|ipad|android|python|java|node|ubuntu|"
+               r"chrome|firefox|outlook|teams|excel|sql|server)\d{1,4}$", re.I),
+]
+_EDGE_PUNCT = "\"'()[]{}<>.,;:?"   # stripped from token edges before checking; "!" is kept (password symbol)
+
+
+def _char_classes(tok: str) -> int:
+    return (any(c.isupper() for c in tok) + any(c.islower() for c in tok) + any(c.isdigit() for c in tok)
+            + any(not c.isalnum() for c in tok))
+
+
+def _mask_password_shaped(text: str, found: list[str]) -> str:
+    def _sub(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        core = raw.strip(_EDGE_PUNCT)
+        if len(core) < _MIN_LEN or _char_classes(core) < 3 or any(rx.match(core) for rx in _SAFE_TOKEN):
+            return raw
+        if "[" in core and "]" in core:          # token already contains a mask placeholder
+            return raw
+        found.append("POSSIBLE_PASSWORD")
+        start = raw.find(core)
+        return raw[:start] + "[POSSIBLE_PASSWORD]" + raw[start + len(core):]
+    return re.sub(r"\S+", _sub, text)
 
 
 @dataclass
@@ -69,4 +110,5 @@ def redact(text: str) -> RedactionResult:
             whole = m.group(0)
             return whole[: start - s0] + f"[{label}]" + whole[end - s0:]
         out = pattern.sub(_sub, out)
+    out = _mask_password_shaped(out, found)  # after the cue-word patterns, so their labels win
     return RedactionResult(text=out, found=sorted(set(found)))

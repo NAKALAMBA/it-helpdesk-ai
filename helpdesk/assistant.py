@@ -72,7 +72,7 @@ def _cite(article: Article) -> str:
 _SECRET_WORDS = {"PASSWORD": "a password", "OTP": "a one-time code", "CARD_NUMBER": "a card number",
                  "API_KEY": "an API key", "GITHUB_TOKEN": "an access token", "AWS_KEY": "an access key",
                  "SLACK_TOKEN": "an access token", "BEARER_TOKEN": "an access token", "JWT": "an access token",
-                 "PRIVATE_KEY": "a private key"}
+                 "PRIVATE_KEY": "a private key", "POSSIBLE_PASSWORD": "something that looks like a password"}
 
 
 def _secret_note(labels: list[str], reset_link: bool = True) -> str:
@@ -83,7 +83,7 @@ def _secret_note(labels: list[str], reset_link: bool = True) -> str:
     """
     what = list(dict.fromkeys(_SECRET_WORDS[label] for label in labels if label in _SECRET_WORDS))
     note = f"You shared {' and '.join(what)} in chat. I've masked it and it was not stored."
-    if {"PASSWORD", "OTP"} & set(labels):
+    if {"PASSWORD", "OTP", "POSSIBLE_PASSWORD"} & set(labels):
         note += " IT will never ask for your password or OTP."
         if reset_link:
             note += " If you still use that password anywhere, change it via https://reset.company.example."

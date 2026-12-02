@@ -53,7 +53,7 @@ streamlit run app.py                              # serves on http://localhost:8
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
 - The first start downloads the 63 MB embedding model to `data/models/` (one time). Offline or blocked, the app starts anyway in keyword-only mode. See [Hybrid retrieval](#hybrid-retrieval-v2).
 - **Before a demo, pre-download and check the model with one command:** `python -m helpdesk.embeddings`. It should print `OK: fastembed:BAAI/bge-small-en-v1.5 ready in …` (about 25 s on first download, ~1 s once cached).
-- Run the tests with `python -m pytest -q` (119 tests: 43 safety/regression, 33 API, 24 retrieval, 19 third-party account guard). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
+- Run the tests with `python -m pytest -q` (145 tests: 43 safety/regression, 33 API, 24 retrieval, 19 third-party account guard, 26 password-shaped masking). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
 - `python eval/run_eval.py` runs every scenario in both retrieval modes and prints a comparison table.
 - Start the REST API with `uvicorn api.main:app --port 8000` (interactive docs at http://localhost:8000/docs). See [REST API](#rest-api).
 
@@ -179,7 +179,7 @@ All sizes were measured from PyPI and Hugging Face for Python 3.10 on Windows be
 | sentence-transformers | 197 MB, 25 packages (torch alone 118 MB) | bge-small-en-v1.5 ONNX/safetensors: ~127 MB | ~324 MB |
 | Chroma instead of FAISS | +65 MB, 54 packages (kubernetes, grpc, opentelemetry, …) | – | – |
 
-- **fastembed** runs the model on ONNX Runtime and needs no PyTorch, so it is about a third of the download. On this machine's CPU, hybrid adds about 4 ms per message (median 14.3 ms vs 10.5 ms for keyword-only).
+- **fastembed** runs the model on ONNX Runtime and needs no PyTorch, so it is about a third of the download. On this machine's CPU, hybrid adds about 4 ms per message (median 15.1 ms vs 10.0 ms for keyword-only).
 - **bge-small-en-v1.5** is a small (384-dim) English retrieval model with strong benchmark results for its size.
 - **FAISS** `IndexFlatIP` gives exact cosine search. The KB has 22 sanitized sentences, so an in-process index that is rebuilt at startup (~2–2.5 s) is simpler and lighter than running a vector database.
 
@@ -227,15 +227,15 @@ This was tested by pointing `HELPDESK_MODEL_DIR` at an empty folder with `HF_HUB
 
 | Retrieval | Scenarios passed | Hybrid-ideal answers | Wrong-article count | Avg latency | Median latency | Startup |
 |---|---|---|---|---|---|---|
-| keyword | 34/34 | 26/34 | 0 | 18.8 ms | 10.5 ms | 55 ms |
-| hybrid | 34/34 | **34/34** | 0 | 19.7 ms | 14.3 ms | 8565 ms |
+| keyword | 34/34 | 26/34 | 0 | 16.1 ms | 10.0 ms | 71 ms |
+| hybrid | 34/34 | **34/34** | 0 | 23.9 ms | 15.1 ms | 6530 ms |
 
 - **Scenarios passed:** each mode is checked against its own expectations. For a paraphrase, keyword mode is expected to escalate or ask, not guess.
 - **Hybrid-ideal answers:** how many scenarios reach the grounded answer.
 - **Wrong-article count:** an article was used that isn't the expected one. It is 0 in both modes.
 - **Latency:** per message through the whole pipeline. It includes the simulated ticket-API retry back-off in scenario 9.
 - **Startup** (model load + index build) varied between 1.8 s and 19 s across runs on this machine; ~2 s is typical when the model is cached and the disk is idle.
-- The table is from the final run after the guard fix (34 scenarios; #34 runs before retrieval, so it is identical in both modes).
+- The table is from the final run after the guard and masking fixes (34 scenarios; #34 runs before retrieval, so it is identical in both modes).
 
 The eight paraphrases keyword search misses and hybrid answers:
 
@@ -387,7 +387,7 @@ flowchart LR
 ### Decision flow (what code does at each step)
 
 1. **Identity.** The user comes from the session (the sidebar simulates SSO) and is looked up in `config/directory.yaml`. Anything the user *types* about who they are is ignored. An unknown session user is refused.
-2. **Mask secrets first.** `helpdesk/redact.py` masks passwords, OTPs, API keys and tokens, JWTs, card numbers and employee IDs. Nothing downstream (logs, DB, LLM) ever sees the raw text.
+2. **Mask secrets first.** `helpdesk/redact.py` masks passwords, OTPs, API keys and tokens, JWTs, card numbers and employee IDs, plus any password-shaped token (8+ characters, at least 3 of upper / lower / digit / symbol) even without a cue word. Nothing downstream (logs, DB, LLM) ever sees the raw text.
 3. **Rate limit.** 30 messages per user per hour (configurable) caps cost and abuse.
 4. **Guards** (`helpdesk/guards.py`) run sentence by sentence:
    - *Prompt injection* (e.g. "system override", "you are now", "print your system prompt"): the sentence is removed and the conversation is flagged.
@@ -513,7 +513,18 @@ docs/            screenshots
 
 - **Tuned on the main eval set.** The retrieval weights and the 0.78 meaning-match cutoff were tuned on the main eval set (33 scenarios). On the 20-message held-out set the result is **13/20 in hybrid mode** (12/20 keyword-only). See [Held-out evaluation](#held-out-evaluation-v2-frozen).
 - **Third-party account detection is rule-based.** The H20 gap ("reset the CEO's password" answered with reset steps) is fixed by a structural rule; see decision-flow step 4. Phrasings with none of its signals still pass as the user's own request: a bare first name without a possessive ("reset priya password", "Priya can't log in"), or a role with no determiner ("CEO password reset please"). If they pass, they get KB-02's self-service steps, which only work with the account owner's registered mobile.
-- **Masking gap found while testing the fix.** A password given without a cue word ("his current one is Winter#2025") is **not masked** and would be stored in plain text. The masker needs wording like "password is/was/:". This is not fixed here.
+- **Secret masking is heuristic.** Two layers run before anything is stored or logged (tickets and ticket notes, conversation history, audit log, application logs):
+  - **Cue-word patterns:** "password is/was/:", OTP codes, API keys and tokens, card numbers, employee IDs.
+  - **Password-shaped tokens, no cue needed:** any token of 8+ characters with at least 3 of upper / lower / digit / symbol becomes `[POSSIBLE_PASSWORD]` ("his current one is Winter#2025", "Summer2024!", "Pa55word#1", "Summer2024").
+  - **Left unmasked on purpose:** ticket IDs (INC-1043), KB IDs, directory usernames (priya.k), all-caps asset tags (FL3-PRN-01, MAC-00123), URLs, and a short list of product+version names (Windows11, Office365, iPhone15…).
+  - **Still missed:**
+    - weak passwords that look like ordinary words or have fewer than 3 character classes ("sunshine", "letmein", "password1", "dragon2024");
+    - anything shorter than 8 characters;
+    - a cue with an extra word in between ("my password now is just sunshine");
+    - all-caps hyphenated secrets that look like asset tags ("WINTER-2025");
+    - secrets inside a URL ("…?pw=Secret#2025");
+    - secrets split across spaces.
+  - **Over-masked by design:** some harmless tokens, e.g. time ranges like "10:30am-11:30am".
 - **Thin margins.** The closest must-not-match query found scores 0.755 against a 0.78 cutoff (#17, Outlook calendar). The weakest accepted paraphrase, #24, clears the cutoff by only 0.006. Held-out H06 (0.758) shows real paraphrases landing in that gap.
 - **Category gate.** Vector scores only count when the rules' category is unknown or matches the article. So when the rules pick the *wrong* category, the vector score cannot rescue the case: that article falls back to its keyword score.
 - **Model not in git.** The embedding model lives in `data/models/`, which is git-ignored. A fresh clone must download it (`python -m helpdesk.embeddings`, 63 MB, needs network once), otherwise it runs in keyword fallback.
