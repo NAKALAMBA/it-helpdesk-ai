@@ -15,6 +15,8 @@ Claude Code (an AI coding assistant) wrote most of this project: the code, the u
 
 7. "Ground rules for this whole session: - Never read, print, log or commit any API key or .env contents; only report "set/not set". - No Co-Authored-By or Claude-Session lines in commits. - One commit per step. After every step: run pytest and eval/run_eval.py; all must pass. If anything fails, fix it before committing; never weaken a test or a must_contain check to make it pass. - Update README.md and AI_LOG.md (my real prompt + anything you got wrong) in the same commit. - Stop and ask me before adding any new paid service or deleting existing features. First: tag the current commit "v1-submission", push the tag, and create branch "v2". Show git status."
 8. "Add a FastAPI service in api/main.py that wraps the existing HelpdeskAssistant: - POST /chat {user_id, message, session_id} → decision JSON (outcome, category, priority, article_id, ticket_id, response, flags) - GET /tickets, GET /tickets/{id}, PATCH /tickets/{id}/status (allowed transitions only) - GET /health (includes LLM status, never the key) Use Pydantic models, correct status codes (400/404/409/422/503), an Idempotency-Key header on POST /chat so retries never create duplicate tickets, and request-ID logging. Add tests with FastAPI TestClient covering happy path, validation errors, unknown ticket, duplicate idempotency key. Document endpoints and curl examples in README. Commit: "feat(api): FastAPI REST layer with idempotent chat endpoint". Then push v2 to origin with upstream tracking (git push -u origin v2) and show git status."
+   - Sent mid-task while the assistant was fixing the test environment: "complete the process"
+9. "Upgrade retrieval to hybrid RAG: - Before installing anything, tell me the download size. Prefer a lightweight embedding option (fastembed with BAAI/bge-small-en-v1.5, ONNX, no PyTorch) over sentence-transformers if it works on this machine; justify the choice in README. - Embed only the SANITIZED KB sentences (never quarantined text) into a local Chroma or FAISS index built at startup. - Final score = weighted blend of vector similarity and the existing keyword score; keep the anchor rule and confidence threshold; below threshold → clarify or ticket, never guess. - If the embedding model can't load (offline, install failure), fall back to keyword-only, set a "retrieval: keyword-fallback" flag, and keep the app running. - Add `python eval/run_eval.py --retrieval keyword|hybrid` and print a comparison table (scenarios passed, wrong-article count, avg latency). - Add 8 paraphrased queries to scenarios.yaml that keyword search misses (e.g. "my internet tunnel keeps dying" → KB-01, "can't get into my account after too many tries" → KB-02). Show which ones keyword fails and hybrid passes. - Expose the retrieval mode in GET /health and the sidebar. All tests and all scenarios in both modes must pass. Commit: "feat(rag): hybrid embedding + keyword retrieval with fallback", push v2."
 
 ## Design constraints the assistant chose (that I kept)
 
@@ -108,11 +110,44 @@ The first draft quoted prompts I never typed and overstated my role ("I reviewed
 - Fix: a project `.venv` with `requirements.txt` installed. The venv's own pip 22.3 could not verify PyPI's SSL certificate here. The assistant did not turn verification off (`--trusted-host`); it installed with Anaconda's pip 26 (`pip --python .venv\Scripts\python.exe`), which checks certificates against the Windows certificate store.
 - On the first run in the fresh venv, the Streamlit sidebar test hit its 30-second limit while nothing was compiled yet. Run alone it passed in ~10 s, and the full suite then passed twice in a row (76/76, ~11 s). The test was not changed.
 
+### 11. Hybrid retrieval step (v2)
+- **One of my two examples can't be matched.** "my internet tunnel keeps dying" → KB-01 does not work with bge-small.
+  - It scores 0.64 against the VPN concept phrases, the same as the Wi-Fi message in scenario #12. Home Wi-Fi trouble scores higher (0.67) than the tunnel query (0.63) against the VPN article's own sentences.
+  - Any setting that let it through would also send Wi-Fi problems to the VPN article. No VPN paraphrase without the word "VPN" passed.
+  - The assistant did not tune a concept phrase to force it. It kept the query as a guard scenario (#32) that escalates to a VPN ticket in both modes, and documented this in the README. The 8 paraphrases cover KB-02/03/04/05/07/08 instead.
+- **First blend settings broke two existing scenarios** (wrong).
+  - Weights 0.4/0.6, similarity scale 0.45–0.75 and anchor bar 0.75 dropped "I can't install Zoom" (#13) below the threshold.
+  - The same settings let "Outlook calendar is not showing meetings" (#17) get the sync article, through a semantic anchor at 0.755.
+  - Caught by: the existing eval scenarios.
+  - Fix: weights 0.3/0.7, scale 0.40–0.70, anchor bar 0.78.
+  - In git history: no (fixed before commit).
+- **Vector score pulled an answer across categories** (wrong). "Teams is slow…" (#8, rules: Teams) became the laptop-performance article KB-05.
+  - Caught by: the eval.
+  - Fix: vector evidence only counts when the rules found no category or agree with the article's category.
+  - Test: `test_vector_never_pulls_answer_across_rule_category`.
+  - In git history: no.
+- **The comparison table was wrong at first** (wrong). `expect_keyword` was merged into `expect` instead of replacing it, so keyword mode inherited hybrid-only keys (`ticket: null`, category, priority) and 8 scenarios failed for the wrong reason.
+  - Caught by: the assistant, reading the failure details.
+  - In git history: no.
+- **A new test broke an existing one** (wrong). The new sidebar AppTest left Streamlit's process-wide `st.cache_resource` holding a keyword-mode assistant with no LLM, so the existing badge test failed in the full run (it passed alone).
+  - Caught by: running the full suite.
+  - Fix: the new test clears the cache before and after. The existing test was not changed.
+  - In git history: no.
+- **README numbers drafted before checking** (over-confident). The draft said 20 indexed sentences (actually 22), a 0.66 tunnel score (0.64 with the final concept phrases) and a 0.78–0.86 accepted range (actually 0.786–0.906).
+  - Caught by: the assistant, recomputing them before commit.
+  - In git history: no.
+- **Environment.**
+  - onnxruntime 1.23 failed to load ("DLL initialization routine failed") because the venv ran on Anaconda's interpreter, which ships MSVC runtime 14.27; onnxruntime needs ≥ 14.40, and Windows has 14.50.
+  - The assistant rebuilt `.venv` on the python.org Python 3.10 rather than changing Anaconda or Windows files.
+  - Hugging Face downloads hit the same SSL interception as pip, so the model download uses `truststore` (OS certificate store, verification on).
+  - One full test run took 133 s, and the existing sidebar test hit its 30 s limit. The next five runs took 24–39 s, with that test at ~5 s. The cause wasn't confirmed, and the test was not changed.
+
 ## What I decided / kept control of
 - I asked for the 12 unseen-query tests and the rule that the assistant must escalate or ask, never guess an article.
 - I told the assistant not to build an OpenAI or local-model adapter without my decision, and to document the untested LLM path honestly instead.
 - I required that API keys and `.env` are never read, printed or committed.
 - I had the AI attribution lines removed from all commit messages, keeping authors, dates and content unchanged.
+- Before anything was installed, the assistant showed me the measured download sizes (fastembed + FAISS ~107 MB, sentence-transformers ~324 MB, Chroma +65 MB), and I chose fastembed + FAISS.
 - For v2 I set the ground rules (prompt 7): one commit per step, tests and eval must pass with no weakened checks, docs and this log updated in the same commit, and no new paid service or deleted feature without asking me.
 - [TODO - confirm or delete: "I agree that the LLM must never decide outcome, priority or tickets, because …"]
 - TODO (my own view on scenario #5, disabling the device-management agent): …

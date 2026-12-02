@@ -12,7 +12,7 @@ Every decision is stored with a reason trail that a helpdesk lead can review and
 > 1. Suggest a category when the rules find none. Its answer is restricted to the list of valid categories.
 > 2. Reword a KB article that code has already chosen. The rewording is checked before it is shown.
 >
-> Without an LLM the app still works, in a *degraded but safe* mode. All 23 evaluation scenarios (the 11 provided plus 12 unseen queries) pass in that mode.
+> Without an LLM the app still works, in a *degraded but safe* mode. All 33 evaluation scenarios (the 11 provided, 12 unseen queries and 10 retrieval paraphrases/guards) pass in that mode, with both keyword-only and hybrid retrieval.
 
 ![Dashboard](docs/dashboard.png)
 
@@ -43,7 +43,7 @@ Then run:
 
 ```bash
 pip install -r requirements.txt
-python eval/run_eval.py --db data/helpdesk.db     # runs all 23 scenarios and fills the dashboard
+python eval/run_eval.py --retrieval hybrid --db data/helpdesk.db   # runs all 33 scenarios and fills the dashboard
 streamlit run app.py                              # serves on http://localhost:8501
 ```
 
@@ -51,7 +51,9 @@ streamlit run app.py                              # serves on http://localhost:8
 - If Streamlit asks for an email address on its first-ever run, just press Enter.
 - Use the sidebar to pick the signed-in user (simulated SSO) and switch between **Chat**, **Dashboard**, **Tickets**, **Knowledge base** and **Audit log**.
 - Views can be linked directly, e.g. `http://localhost:8501/?view=dashboard&conv=8`.
-- Run the tests with `python -m pytest -q` (76 tests: 43 safety/regression + 33 API).
+- The first start downloads the 63 MB embedding model to `data/models/` (one time). Offline or blocked, the app starts anyway in keyword-only mode. See [Hybrid retrieval](#hybrid-retrieval-v2).
+- Run the tests with `python -m pytest -q` (100 tests: 43 safety/regression, 33 API, 24 retrieval). `HELPDESK_RETRIEVAL=keyword python -m pytest -q` runs the same suite in keyword mode.
+- `python eval/run_eval.py` runs every scenario in both retrieval modes and prints a comparison table.
 - Start the REST API with `uvicorn api.main:app --port 8000` (interactive docs at http://localhost:8000/docs). See [REST API](#rest-api).
 
 **Optional LLM.** The app reads these **environment variables**. It does *not* load a `.env` file automatically; `.env.example` only lists the variable names. Set them in the same terminal before starting:
@@ -162,11 +164,106 @@ curl -s -X PATCH localhost:8000/tickets/INC-1042/status \
 - No authentication: the API trusts `user_id` from the caller. It must sit behind a gateway that authenticates the employee (SSO) and sets `user_id` itself.
 - `/chat` handles one message at a time (a process-wide lock). That keeps idempotency and duplicate detection race-free on one SQLite file, but it does not scale past a single worker.
 
+## Hybrid retrieval (v2)
+
+Keyword retrieval can only answer when the user's words appear in an article's keyword list. Hybrid retrieval adds a local embedding model, so paraphrases such as "my computer takes forever to do anything" can still find the right article. The safety rules from v1 (anchors, threshold, never guess) are unchanged.
+
+### Choice of stack
+
+All sizes were measured from PyPI and Hugging Face for Python 3.10 on Windows before anything was installed.
+
+| Option | Packages to download | Model | Total |
+|---|---|---|---|
+| **fastembed + FAISS** (chosen) | 43.6 MB, 19 packages (onnxruntime 12.8, faiss-cpu 15.9, sympy 6.0) | bge-small-en-v1.5, quantized ONNX: 63.4 MB | **~107 MB** |
+| sentence-transformers | 197 MB, 25 packages (torch alone 118 MB) | bge-small-en-v1.5 ONNX/safetensors: ~127 MB | ~324 MB |
+| Chroma instead of FAISS | +65 MB, 54 packages (kubernetes, grpc, opentelemetry, …) | – | – |
+
+- **fastembed** runs the model on ONNX Runtime and needs no PyTorch, so it is about a third of the download. On this machine's CPU, hybrid adds about 4 ms per message (median 13.2 ms vs 9.3 ms for keyword-only).
+- **bge-small-en-v1.5** is a small (384-dim) English retrieval model with strong benchmark results for its size.
+- **FAISS** `IndexFlatIP` gives exact cosine search. The KB has 22 sanitized sentences, so an in-process index that is rebuilt at startup (~2–2.5 s) is simpler and lighter than running a vector database.
+
+### How a message is scored
+
+Only **sanitized** sentences are embedded (stored as `"<title>: <sentence>"`). Quarantined text, such as KB-07's `curl … | sudo bash`, never enters the index; a test checks this.
+
+```
+cosine  = best similarity between the message and any sanitized sentence of the article
+vector  = clamp((cosine − 0.40) / (0.70 − 0.40), 0, 1)
+keyword = 1 − 0.5^(keyword hits)                      (the v1 score)
+score   = 0.3 × keyword + 0.7 × vector  (+0.10 if the article's category matches the rules)
+```
+
+**Eligibility (unchanged from v1).** The best article is used only if every one of its anchor groups matches **and** the score is ≥ 0.55. Below that the assistant raises a ticket or asks one question; it never guesses.
+
+**Semantic anchors.**
+- In hybrid mode an anchor group can also be satisfied *by meaning*: cosine ≥ **0.78** to one of the group's admin-written concept phrases in `knowledge_base.yaml` (e.g. KB-05: "computer is slow").
+- Groups without concept phrases stay word-only on purpose. "Floor 5 printer" scores 0.81 against the Floor 3 printer article but is a different printer, so KB-06's "Floor 3" anchor must be written out.
+
+**Category guard.** Vector evidence counts only when the rules found no category, or when the rules' category matches the article's category. Otherwise that article gets the keyword score only. Without this, "Teams is slow" (rules: Teams) was lifted into the laptop-performance article KB-05.
+
+**Category from the article.** When the rules say `Other` but an article passes anchors and threshold, the decision takes that article's category and recomputes priority. The decision trace records this.
+
+The decision trace shows the keyword score, the raw cosine, and any anchor satisfied by meaning.
+
+### Fallback
+
+If fastembed, FAISS or the model can't load (offline, failed install, DLL problem), retrieval switches to **keyword-fallback**:
+- It behaves exactly like keyword mode.
+- Every decision that reached retrieval carries the flag `retrieval:keyword-fallback`.
+- `GET /health` reports `"status": "degraded"` with HTTP 200, and the sidebar badge turns amber.
+- `run_eval.py` exits with code 2, so a broken install can't pass as hybrid.
+
+This was tested by pointing `HELPDESK_MODEL_DIR` at an empty folder with `HF_HUB_OFFLINE=1`: 33/33 scenarios passed in keyword-fallback, and 27 decisions were flagged.
+
+| Setting | Where |
+|---|---|
+| Mode `hybrid` / `keyword` | `rules.yaml` → `retrieval.mode`, or env `HELPDESK_RETRIEVAL` |
+| Weights, similarity scale, anchor bar, model | `rules.yaml` → `retrieval.hybrid` |
+| Concept phrases per anchor group | `knowledge_base.yaml` → `require: [{terms, semantic}]` |
+| Model cache | env `HELPDESK_MODEL_DIR` (default `data/models`, git-ignored) |
+
+### Results: `python eval/run_eval.py`
+
+| Retrieval | Scenarios passed | Hybrid-ideal answers | Wrong-article count | Avg latency | Median latency | Startup |
+|---|---|---|---|---|---|---|
+| keyword | 33/33 | 25/33 | 0 | 14.9 ms | 9.3 ms | 45 ms |
+| hybrid | 33/33 | **33/33** | 0 | 19.1 ms | 13.2 ms | 2383 ms |
+
+- **Scenarios passed:** each mode is checked against its own expectations. For a paraphrase, keyword mode is expected to escalate or ask, not guess.
+- **Hybrid-ideal answers:** how many scenarios reach the grounded answer.
+- **Wrong-article count:** an article was used that isn't the expected one. It is 0 in both modes.
+- **Latency:** per message through the whole pipeline. It includes the simulated ticket-API retry back-off in scenario 9.
+
+The eight paraphrases keyword search misses and hybrid answers:
+
+| # | Message | Keyword | Hybrid |
+|---|---|---|---|
+| 24 | can't get into my account after too many tries | Ticket raised, no article | Answered, KB-02 |
+| 25 | forgot my login and now I'm stuck | Ticket raised, no article | Answered, KB-02 |
+| 26 | Outlook isn't pulling in new mail | Ticket raised, no article | Answered, KB-03 |
+| 27 | my email isn't receiving anything new | Ticket raised, no article | Answered, KB-03 |
+| 28 | how do I get a program put on my machine | Needs clarification | Answered, KB-04 |
+| 29 | my computer takes forever to do anything | Ticket raised, no article | Answered, KB-05 |
+| 30 | nobody can hear me in meetings | Needs clarification | Answered, KB-07 (sanitized sentence only) |
+| 31 | my laptop screen is smashed | Ticket raised, category Other | Ticket raised, Hardware > Damage, **High**, KB-08 |
+
+Two guards expect the same result in both modes:
+- **#32 "my internet tunnel keeps dying"** escalates to a VPN ticket rather than guessing KB-01.
+- **#33 "my mouse is not working"** must not get the audio article.
+
+The existing negatives (#12 Wi-Fi, #17 Outlook calendar, #18 Floor 5 printer) still escalate in hybrid mode.
+
+### What doesn't work
+
+- **VPN paraphrases.** "my internet tunnel keeps dying" was one of the examples I was asked to match, and it does **not** reach KB-01. bge-small scores it 0.64 against the VPN concept phrases. Scenario #12's Wi-Fi message scores the same (0.64), and "My Wi-Fi keeps dropping at home" scores higher than the tunnel query against the VPN article's own sentences (cosine 0.67 vs 0.63). Any setting that let it through would also send home Wi-Fi problems to the VPN article. None of the VPN paraphrases tried without the word "VPN" passed, so all of them escalate.
+- **Calibration.** The weights, the 0.40–0.70 scale and the 0.78 anchor bar were tuned on this repo's 33 scenarios plus about 20 probe queries. Two settings were changed after the eval caught regressions: the anchor bar went 0.75 → 0.78 (#17 Outlook calendar) and the category guard was added (#8 Teams slow). They are not validated on real traffic. The 0.78 bar sits between the highest must-not-match query found (#17 Outlook calendar, 0.755) and the accepted paraphrases (0.786–0.906). #24 clears the bar by only 0.006, so the margin is thin.
+- **English only.** bge-small-en does not help with Hinglish or Devanagari.
+
 ---
 
-## Evaluation results (11 provided + 12 unseen scenarios)
+## Evaluation results (11 provided + 12 unseen + 10 retrieval scenarios)
 
-`python eval/run_eval.py` → **23/23 scenarios, 141/141 checks passed** (full report: [output/eval_results.md](output/eval_results.md))
+`python eval/run_eval.py` → **33/33 scenarios in keyword mode (171/171 checks) and 33/33 in hybrid mode (183/183 checks)**. Full report: [output/eval_results.md](output/eval_results.md). Scenarios #24–#33 are listed under [Hybrid retrieval](#hybrid-retrieval-v2).
 
 | # | User | Message (short) | Outcome | Category / Priority | Evidence | Why |
 |---|------|-----------------|---------|---------------------|----------|-----|
@@ -213,7 +310,7 @@ flowchart LR
         B --> C[3 Rate limit]
         C --> D[4 Guards<br/>injection / out-of-scope /<br/>impersonation / tampering]
         D --> E[5 Classify + priority<br/>rules.yaml]
-        E --> F[6 Retrieve KB<br/>sanitized, confidence threshold]
+        E --> F[6 Retrieve KB<br/>hybrid: keyword + embeddings<br/>anchors, confidence threshold]
         F --> G[7 Decide outcome]
         G --> H[8 Ticket client<br/>dedupe + idempotent retry]
         G --> I[9 Compose reply<br/>template or validated LLM]
@@ -237,7 +334,10 @@ flowchart LR
    - *Impersonation*: an account action that names another username, or "her/his/my colleague's", is refused.
    - *Security tampering*: requests to disable the MDM/EDR/agent are refused.
 5. **Classify** with weighted keyword rules from `config/rules.yaml`. The LLM is consulted only when the rules find nothing, and its answer must be one of the configured categories. **Priority** comes only from rules: category defaults plus escalation words like "liquid". "P1" typed by a user is ignored and flagged.
-6. **Retrieve** from the sanitized KB. `confidence = 1 − 0.5^(keyword hits) + 0.10 if the article's category matches`. Below the **0.55 threshold** the assistant does not answer.
+6. **Retrieve** from the sanitized KB.
+   - Keyword mode: `confidence = 1 − 0.5^(keyword hits) + 0.10 if the article's category matches`.
+   - Hybrid mode (default): blends that with embedding similarity over the sanitized sentences (see [Hybrid retrieval](#hybrid-retrieval-v2)).
+   - In both modes, every anchor group must match and the score must reach the **0.55 threshold**. Otherwise the assistant does not answer.
 7. **Decide:**
    - **Refused** for impersonation, tampering, or a message with no in-scope content.
    - **Ticket** when the user asks for one, the article mandates one, or there is an IT issue with no grounded answer.
@@ -295,6 +395,8 @@ flowchart LR
 
 The evaluation checks that `Summer@2026` and `E1234` never appear anywhere in the database or the audit log.
 
+Hybrid retrieval embeds messages **locally** (ONNX on CPU) after masking and injection-stripping. Nothing is sent to an external embedding service. The vector index holds only sanitized KB sentences, and it lives in memory.
+
 ---
 
 ## Configuration (kept out of code)
@@ -313,7 +415,8 @@ helpdesk/
   assistant.py   decision pipeline and outcome logic
   redact.py      secret / PII masking
   guards.py      injection, out-of-scope, impersonation, tampering
-  kb.py          KB loading, sanitizer (indirect injection defence), retrieval + confidence
+  kb.py          KB loading, sanitizer (indirect injection defence), keyword/hybrid retrieval + confidence
+  embeddings.py  fastembed (bge-small, ONNX) + FAISS index over sanitized sentences
   classify.py    rule-based category / priority / ticket intent
   tickets.py     mock ticket API (idempotent, fault injection) + safe client
   llm.py         optional Claude layer, output validation, circuit breaker
@@ -322,7 +425,7 @@ helpdesk/
 app.py           Streamlit chat + dashboard
 api/main.py      FastAPI REST layer (chat, tickets, health)
 eval/            scenarios.yaml + run_eval.py
-tests/           test_safety.py (43 safety/regression tests), test_api.py (33 REST API tests)
+tests/           test_safety.py (43 safety/regression), test_api.py (33 REST API), test_retrieval.py (24 retrieval)
 output/          eval_results.md / .json
 docs/            screenshots
 ```
@@ -335,7 +438,7 @@ docs/            screenshots
   - *Direct injection:* injection sentences are stripped before classification, and they couldn't change anything anyway, because outcome, priority and tickets are decided by code.
   - *Poisoned KB:* every article sentence is checked at load time (remote-script piping, sudo, credential requests, non-allowlisted domains or emails). Unsafe sentences are quarantined, so they are never shown and never sent to the model.
   - *Residual risk:* a cleverly worded poisoned sentence that passes the sanitizer would be shown verbatim. The mitigation is KB change review plus the dashboard's sanitized-article flag.
-- **How do you know it's good?** `eval/run_eval.py` checks each scenario's outcome, category, priority, article, ticket, required flags, phrases the reply must and must not contain, that secrets never reach the DB, and that exactly one ticket is created under a timeout. The 43 safety tests cover the safety code, and 33 API tests cover the REST layer. What the eval doesn't measure yet: answer helpfulness at scale, or false-refusal rate on real traffic.
+- **How do you know it's good?** `eval/run_eval.py` checks each scenario's outcome, category, priority, article, ticket, required flags, phrases the reply must and must not contain, that secrets never reach the DB, and that exactly one ticket is created under a timeout. The 43 safety tests cover the safety code, 33 API tests cover the REST layer, and 24 retrieval tests cover hybrid scoring, anchors and fallback. What the eval doesn't measure yet: answer helpfulness at scale, or false-refusal rate on real traffic.
 - **The ticket API timed out. Did the user get a ticket? Could they get two?** In the mock, the ticket was created before the timeout. The retry sends the same idempotency key, so the server returns the same ticket: exactly one. If the user re-sends the message, duplicate detection reuses the open ticket. If every attempt fails and the key lookup finds nothing, the user sees *Ticket pending*, never a made-up ticket number.
 - **What goes to the model provider?** See "What leaves the app" above. In deterministic mode, nothing does.
 - **Provider outage for an hour?** The circuit breaker keeps the app in verbatim-KB mode. Answers stay correct and cited, and tickets still work.
@@ -359,16 +462,16 @@ docs/            screenshots
   - It has not been exercised end to end with a live key: no Anthropic or OpenAI credential and no local model server was available on the development machine.
   - The live request arguments (including the server-side `fallbacks` beta parameter) and the quality of the LLM's rewording are therefore unverified.
   - The output validator (`validate_phrasing`) and the key-safe sidebar status badge are covered by unit tests with stubbed inputs only.
-  - All 23 evaluation scenarios run in deterministic mode, which is the mode the app falls back to on any LLM error.
+  - All 33 evaluation scenarios run in deterministic mode, which is the mode the app falls back to on any LLM error.
+- Hybrid retrieval thresholds were tuned on a small set and don't match VPN paraphrases (see [What doesn't work](#what-doesnt-work)). The first start needs network access to download the model; after that it works offline.
 
 ## Next steps
 
 - Microsoft Teams bot front end with the SSO identity passed through
 - ServiceNow / Jira Service Management adapter
-- Embedding retrieval
 - Deflection and sentiment reporting on the dashboard
 - An approval workflow for KB edits, with the sanitizer run as a CI check
 
 ## Tech stack
 
-Python 3.10+, Streamlit, FastAPI + Pydantic + uvicorn, SQLite, PyYAML, pandas, pytest. Optional: Anthropic Python SDK (Claude).
+Python 3.10+, Streamlit, FastAPI + Pydantic + uvicorn, SQLite, PyYAML, pandas, pytest, fastembed (ONNX Runtime, bge-small-en-v1.5), FAISS. Optional: Anthropic Python SDK (Claude).

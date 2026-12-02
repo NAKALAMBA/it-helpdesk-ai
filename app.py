@@ -65,6 +65,23 @@ def render_llm_badge() -> None:
     if s["last_error"]:
         st.caption(f"Last LLM error: {s['last_error']}")
 
+def render_retrieval_badge() -> None:
+    """Sidebar badge: which retrieval mode answered this session's questions."""
+    r = assistant.kb.status()
+    if r["mode"] == "hybrid":
+        colour, label = "#15803d", f"hybrid · {r['model']} · {r['indexed_sentences']} sanitized sentences"
+    elif r["mode"] == "keyword":
+        colour, label = "#6b7280", "keyword only (configured)"
+    else:
+        colour, label = "#b45309", "keyword-fallback - embedding model unavailable"
+    st.markdown(
+        f'<div style="border:1px solid {colour};border-radius:8px;padding:6px 10px;font-size:0.85rem">'
+        f'<span style="color:{colour};font-weight:600">● Retrieval: {html.escape(label)}</span></div>',
+        unsafe_allow_html=True)  # label is built from config/status values and html.escape'd
+    if r["error"]:
+        st.caption(f"Retrieval error: {r['error']}")
+
+
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
     st.title("🛠️ IT Helpdesk AI")
@@ -75,6 +92,7 @@ with st.sidebar:
     st.write("Open tickets: " + (", ".join(t["id"] for t in open_t) if open_t else "none"))
     st.divider()
     render_llm_badge()
+    render_retrieval_badge()
     st.divider()
     st.write("**Demo controls**")
     if st.button("Simulate ticket API timeout on next create"):

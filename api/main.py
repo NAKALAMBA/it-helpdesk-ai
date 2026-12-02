@@ -7,7 +7,7 @@ Endpoints
   GET   /tickets                 list tickets (filters: user_id, status; limit/offset)
   GET   /tickets/{id}            one ticket
   PATCH /tickets/{id}/status     move a ticket along the allowed lifecycle
-  GET   /health                  DB + LLM status (never the API key)
+  GET   /health                  DB, LLM and retrieval status (never the API key)
 
 Security notes
   - user_id is trusted from the caller. In production this service must sit behind a gateway
@@ -120,10 +120,11 @@ class StatusChange(BaseModel):
 
 
 class Health(BaseModel):
-    status: Literal["ok", "degraded"]
+    status: Literal["ok", "degraded"]   # degraded: DB down (503) or embedding retrieval fell back (200)
     version: str
     db: Literal["ok", "error"]
     llm: dict
+    retrieval: dict | None              # {mode, requested, model, indexed_sentences, error}
 
 
 class ErrorBody(BaseModel):
@@ -287,7 +288,11 @@ def create_app(assistant: HelpdeskAssistant | None = None) -> FastAPI:
 
     @app.get("/health", response_model=Health, responses={503: {"model": Health}})
     def health():
-        """Liveness + dependencies. LLM info comes from llm_status(), which whitelists non-secret fields."""
+        """Liveness + dependencies. LLM info comes from llm_status(), which whitelists non-secret fields.
+
+        Retrieval is "hybrid", "keyword" (configured) or "keyword-fallback" (embedding model failed to
+        load; the service still answers, keyword-only). Fallback reports status "degraded" with HTTP 200.
+        """
         try:
             assistant = get_assistant()
             assistant.store.query("SELECT 1")
@@ -296,8 +301,10 @@ def create_app(assistant: HelpdeskAssistant | None = None) -> FastAPI:
             log.error("health: database check failed (%s)", type(e).__name__)
             assistant, db_ok = state["assistant"], False
         llm = llm_status(assistant.llm) if assistant is not None else llm_status(None)
-        body = Health(status="ok" if db_ok else "degraded", version=API_VERSION, db="ok" if db_ok else "error",
-                      llm=llm).model_dump()
+        retrieval = assistant.kb.status() if assistant is not None else None
+        fell_back = bool(retrieval and retrieval["mode"] == "keyword-fallback")
+        body = Health(status="ok" if db_ok and not fell_back else "degraded", version=API_VERSION,
+                      db="ok" if db_ok else "error", llm=llm, retrieval=retrieval).model_dump()
         return JSONResponse(body, status_code=200 if db_ok else 503)
 
     return app

@@ -39,8 +39,16 @@ user_priority_requests: ['\bp[0-4]\b', 'mark (this|it) (as )?(urgent|critical|hi
 
 # ------------------------------------------------------------- retrieval
 retrieval:
+  mode: hybrid                 # hybrid | keyword  (env HELPDESK_RETRIEVAL overrides)
   confidence_threshold: 0.55   # below this the assistant does NOT answer from the KB
   category_match_bonus: 0.10
+  hybrid:
+    model: BAAI/bge-small-en-v1.5   # fastembed / ONNX; falls back to keyword-only if it can't load
+    keyword_weight: 0.3
+    vector_weight: 0.7
+    similarity_floor: 0.40     # cosine at/below this counts as 0 (bge-small: unrelated text ~0.40-0.55)
+    similarity_ceiling: 0.70   # cosine at/above this counts as 1
+    anchor_similarity: 0.78    # a semantic anchor group needs cosine >= this to a concept phrase
 
 # ------------------------------------------------------------- scope
 # Sentences matching these are out of scope for IT support and are refused

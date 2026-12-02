@@ -90,10 +90,11 @@ def _secret_note(labels: list[str]) -> str:
 
 
 class HelpdeskAssistant:
-    def __init__(self, store: Store, cfg: Config | None = None, llm: LLM | None = None):
+    def __init__(self, store: Store, cfg: Config | None = None, llm: LLM | None = None,
+                 retrieval: str | None = None, embedder_factory=None):
         self.cfg = cfg or load_config()
         self.store = store
-        self.kb = KnowledgeBase(self.cfg)
+        self.kb = KnowledgeBase(self.cfg, mode=retrieval, embedder_factory=embedder_factory)
         self.classifier = Classifier(self.cfg)
         self.guards = Guards(self.cfg)
         self.llm = llm
@@ -234,7 +235,10 @@ class HelpdeskAssistant:
         priority, prio_reason = self.classifier.priority(category, text)
         reasons.append(f"Priority {priority}: {prio_reason}.")
 
-        # 7. Retrieval with confidence threshold.
+        # 7. Retrieval with confidence threshold (keyword or hybrid; anchors always apply).
+        if self.kb.mode == "keyword-fallback":
+            flags.append("retrieval:keyword-fallback")
+            reasons.append(f"Embedding retrieval unavailable ({self.kb.retrieval_error}); keyword-only retrieval used.")
         hit = self.kb.best(text, category if category != "Other" else None)
         article = hit.article if hit and hit.eligible and hit.confidence >= self.kb.threshold else None
         confidence = hit.confidence if hit and hit.eligible else 0.0
@@ -243,10 +247,21 @@ class HelpdeskAssistant:
                 verdict = f"missing required topic term (one of {hit.missing_anchor}) - not used"
             else:
                 verdict = "used" if article else "below threshold - not used"
+            detail = f"matched {hit.matched}"
+            if hit.vector_similarity is not None:
+                detail += f", keyword {hit.keyword_score:.2f}, cosine {hit.vector_similarity:.2f}"
+            if hit.semantic_anchors:
+                detail += f", anchor satisfied by meaning: {hit.semantic_anchors}"
             reasons.append(f"Best KB match {hit.article.id} confidence {hit.confidence:.2f} "
-                           f"(threshold {self.kb.threshold}, matched {hit.matched}) - {verdict}.")
+                           f"(threshold {self.kb.threshold}, {self.kb.mode}, {detail}) - {verdict}.")
         else:
-            reasons.append("No KB article matched.")
+            reasons.append(f"No KB article matched ({self.kb.mode}).")
+        if article and category == "Other":
+            # Rules found no category but a grounded article passed anchors + threshold.
+            category = article.category
+            priority, prio_reason = self.classifier.priority(category, text)
+            reasons.append(f"Category {category} taken from grounded article {article.id}; "
+                           f"priority {priority}: {prio_reason}.")
         privileged = self.classifier.privileged_access(text)
         if privileged:
             flags.append("privileged_access_request")

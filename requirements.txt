@@ -6,5 +6,12 @@ pytest>=8.0
 fastapi>=0.110
 uvicorn>=0.29
 httpx>=0.27
+# Hybrid retrieval (helpdesk/embeddings.py). Optional: if these or the model are missing the
+# app falls back to keyword-only retrieval. ~44 MB of wheels + a 63 MB ONNX model on first run.
+fastembed>=0.3
+faiss-cpu>=1.8
+# Lets the one-time model download verify HTTPS against the OS certificate store
+# (needed behind TLS-inspecting proxies/antivirus). Verification stays on.
+truststore>=0.9
 # Optional: only used when LLM_PROVIDER=anthropic and an API key is configured.
 anthropic>=1.0
