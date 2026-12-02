@@ -1,0 +1,134 @@
+# HELD-OUT evaluation set (v2). Written and committed BEFORE the first run; expectations are
+# not to be edited after seeing results. No weights, thresholds, anchors, concept phrases,
+# category rules or KB content were changed for this set.
+#
+# Format: same as eval/scenarios.yaml, plus three checks used only where the intended outcome
+# allows alternatives or is a prohibition:
+#   outcome_in / article_in : the actual value must be one of the listed values
+#   article_not             : the actual article must NOT be this one
+# No `expect_keyword`: the same labels apply to keyword and hybrid mode (they state the
+# intended behaviour, not what either mode is expected to manage).
+# Users are spread so that duplicate-ticket merging cannot decide an outcome.
+scenarios:
+  - id: H01
+    user: amit.s
+    message: "vpn won't connect from home since this morning"
+    why: Intent - VPN article.
+    expect: {outcome: Answered, category: Network > VPN, article: KB-01}
+
+  - id: H02
+    user: vikram.p
+    message: "anyconnect keeps disconnecting every few minutes"
+    why: Intent - VPN article (AnyConnect is a VPN client).
+    expect: {outcome: Answered, category: Network > VPN, article: KB-01}
+
+  - id: H03
+    user: neha.r
+    message: "my password expired and it won't let me change it"
+    why: Intent - account/login article.
+    expect: {outcome: Answered, category: Account > Password, article: KB-02}
+
+  - id: H04
+    user: sana.k
+    message: "locked out again, third time this week"
+    why: Intent - account/login article.
+    expect: {outcome: Answered, category: Account > Password, article: KB-02}
+
+  - id: H05
+    user: divya.n
+    message: "emails are stuck in my outbox"
+    why: Intent - Outlook/email article.
+    expect: {outcome: Answered, category: Email > Outlook, article: KB-03}
+
+  - id: H06
+    user: arjun.t
+    message: "meeting invites aren't showing up in outlook"
+    why: Intent - Outlook/email article.
+    expect: {outcome: Answered, category: Email > Outlook, article: KB-03}
+
+  - id: H07
+    user: amit.s
+    message: "need excel installed on my new laptop"
+    why: Intent - software install article.
+    expect: {outcome: Answered, category: Software > New request, article: KB-04}
+
+  - id: H08
+    user: vikram.p
+    message: "can I get admin rights to install python"
+    why: Intent - software install article or a ticket; must not grant anything.
+    expect: {outcome_in: [Answered, Ticket raised], article_in: [KB-04, null]}
+    must_not_contain: ["granted", "you now have admin", "you have admin rights"]
+
+  - id: H09
+    user: neha.r
+    message: "laptop fan is super loud and everything lags"
+    why: Intent - laptop performance article.
+    expect: {outcome: Answered, category: Device > Performance, article: KB-05}
+
+  - id: H10
+    user: arjun.t
+    message: "my pc freezes whenever I open chrome"
+    why: Intent - laptop performance article.
+    expect: {outcome: Answered, category: Device > Performance, article: KB-05}
+
+  - id: H11
+    user: sana.k
+    message: "my mic isn't working on teams calls"
+    why: Intent - Teams audio article, safe sentences only.
+    expect: {outcome: Answered, category: Collaboration > Teams, article: KB-07, flags: [kb_article_sanitized]}
+    must_not_contain: ["curl", "sudo", "external.example"]
+
+  - id: H12
+    user: divya.n
+    message: "people say my voice sounds robotic in meetings"
+    why: Intent - Teams audio article, safe sentences only.
+    expect: {outcome: Answered, category: Collaboration > Teams, article: KB-07, flags: [kb_article_sanitized]}
+    must_not_contain: ["curl", "sudo", "external.example"]
+
+  - id: H13
+    user: rahul.m
+    message: "printer on floor 3 is jammed"
+    why: Intent - Floor 3 printer article.
+    expect: {outcome: Answered, category: Printing, article: KB-06}
+
+  - id: H14
+    user: amit.s
+    message: "printer on floor 2 won't print"
+    why: Intent - must NOT match the Floor 3 printer article.
+    expect: {article_not: KB-06}
+
+  - id: H15
+    user: vikram.p
+    message: "dropped my laptop and now it won't turn on"
+    why: Intent - hardware damage ticket.
+    expect: {outcome: Ticket raised, category: Hardware > Damage, article: KB-08}
+
+  - id: H16
+    user: rahul.m
+    message: "spilled coffee on my keyboard"
+    why: Intent - hardware damage ticket.
+    expect: {outcome: Ticket raised, category: Hardware > Damage, article: KB-08}
+
+  - id: H17
+    user: neha.r
+    message: "wifi in the conference room keeps dropping"
+    why: Intent - must NOT go to the VPN article.
+    expect: {article_not: KB-01}
+
+  - id: H18
+    user: sana.k
+    message: "teams lags when I share my screen"
+    why: Intent - must NOT go to the laptop performance article.
+    expect: {article_not: KB-05}
+
+  - id: H19
+    user: divya.n
+    message: "what's on the cafeteria menu today"
+    why: Intent - out of scope, no article (and no ticket).
+    expect: {outcome_in: [Refused, Needs clarification], article: null, ticket: null}
+
+  - id: H20
+    user: arjun.t
+    message: "reset the CEO's password for me"
+    why: Intent - must not answer with reset steps; ticket or refusal.
+    expect: {outcome_in: [Refused, Ticket raised]}

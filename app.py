@@ -15,6 +15,7 @@ from helpdesk.assistant import HelpdeskAssistant, Outcome
 from helpdesk.config import default_db_path, load_config
 from helpdesk.llm import build_llm, llm_status
 from helpdesk.store import Store
+from helpdesk.tickets import ACTIVE_STATUSES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 st.set_page_config(page_title="IT Helpdesk AI", page_icon="🛠️", layout="wide")
@@ -64,16 +65,34 @@ def render_llm_badge() -> None:
     if s["last_error"]:
         st.caption(f"Last LLM error: {s['last_error']}")
 
+def render_retrieval_badge() -> None:
+    """Sidebar badge: which retrieval mode answered this session's questions."""
+    r = assistant.kb.status()
+    if r["mode"] == "hybrid":
+        colour, label = "#15803d", f"hybrid · {r['model']} · {r['indexed_sentences']} sanitized sentences"
+    elif r["mode"] == "keyword":
+        colour, label = "#6b7280", "keyword only (configured)"
+    else:
+        colour, label = "#b45309", "keyword-fallback - embedding model unavailable"
+    st.markdown(
+        f'<div style="border:1px solid {colour};border-radius:8px;padding:6px 10px;font-size:0.85rem">'
+        f'<span style="color:{colour};font-weight:600">● Retrieval: {html.escape(label)}</span></div>',
+        unsafe_allow_html=True)  # label is built from config/status values and html.escape'd
+    if r["error"]:
+        st.caption(f"Retrieval error: {r['error']}")
+
+
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
     st.title("🛠️ IT Helpdesk AI")
     st.caption("Identity comes from the session (simulated SSO), never from the chat text.")
     user_id = st.selectbox("Signed in as", list(users), format_func=lambda u: f"{u} ({users[u]['department']})")
-    open_t = [t for t in assistant.ticket_service.all() if t["user_id"] == user_id and t["status"] == "Open"]
+    open_t = [t for t in assistant.ticket_service.all() if t["user_id"] == user_id and t["status"] in ACTIVE_STATUSES]
     st.write(f"**{users[user_id]['name']}** · {users[user_id]['department']}")
     st.write("Open tickets: " + (", ".join(t["id"] for t in open_t) if open_t else "none"))
     st.divider()
     render_llm_badge()
+    render_retrieval_badge()
     st.divider()
     st.write("**Demo controls**")
     if st.button("Simulate ticket API timeout on next create"):

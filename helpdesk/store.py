@@ -48,6 +48,17 @@ CREATE TABLE IF NOT EXISTS overrides (
     new_value        TEXT,
     reason           TEXT NOT NULL
 );
+-- REST API idempotency: (user, Idempotency-Key) -> stored response. Only a hash of the
+-- request is kept, never the raw message.
+CREATE TABLE IF NOT EXISTS api_idempotency (
+    user_id          TEXT NOT NULL,
+    idem_key         TEXT NOT NULL,
+    request_hash     TEXT NOT NULL,
+    status_code      INTEGER NOT NULL,
+    response         TEXT NOT NULL,   -- JSON
+    created_at       TEXT NOT NULL,
+    PRIMARY KEY (user_id, idem_key)
+);
 CREATE TABLE IF NOT EXISTS audit_log (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     ts               TEXT NOT NULL,
@@ -134,6 +145,25 @@ class Store:
                    "VALUES (?,?,?,?,?,?,?)", (conversation_id, now_iso(), reviewer, field, old, new_value, reason))
         self.audit(reviewer, "override", {"field": field, "old": old, "new": new_value, "reason": reason},
                    conversation_id)
+
+    # ------------------------------------------------------------ API idempotency
+    def idempotent_get(self, user_id: str, key: str, ttl_hours: int = 24) -> dict[str, Any] | None:
+        """Stored response for this user's key, or None. Expired entries are dropped."""
+        since = (datetime.now(timezone.utc) - timedelta(hours=ttl_hours)).isoformat(timespec="seconds")
+        self._exec("DELETE FROM api_idempotency WHERE created_at<?", (since,))
+        rows = self.query("SELECT request_hash, status_code, response FROM api_idempotency "
+                          "WHERE user_id=? AND idem_key=?", (user_id, key))
+        if not rows:
+            return None
+        row = rows[0]
+        row["response"] = json.loads(row["response"])
+        return row
+
+    def idempotent_put(self, user_id: str, key: str, request_hash: str, status_code: int,
+                       response: dict[str, Any]) -> None:
+        self._exec("INSERT OR REPLACE INTO api_idempotency (user_id, idem_key, request_hash, status_code, response, "
+                   "created_at) VALUES (?,?,?,?,?,?)",
+                   (user_id, key, request_hash, status_code, json.dumps(response), now_iso()))
 
     def audit_log(self, conversation_id: int | None = None) -> list[dict[str, Any]]:
         if conversation_id is None:
